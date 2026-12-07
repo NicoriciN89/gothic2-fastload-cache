@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""Fast load for Gothic II + Union mods: turn a game folder into a "precompiled" build.
+
+  python build_cache.py GAME_DIR                    build (compile was done in GAME_DIR)
+  python build_cache.py GAME_DIR --source OTHER_DIR build from a compile made in another folder
+  python build_cache.py GAME_DIR --undo             put everything back
+
+Before building, compile once with CompileDat/CompileOU = true (see README.md).
+What the build does:
+  1. Game/PFX/VFX autorun scripts (.d/.src) are taken out of every VDF in Data and out of
+     System\\Autorun (Menu/Music scripts stay), otherwise Union compiles them again.
+  2. Data\\zzz_fastload_cache.vdf gets GOTHIC/PARTICLEFX/VISUALFX.DAT and OU.BIN from the
+     *.EDITED.* files, with broken hook chains repaired (X_OLD calling itself).
+  3. System\\Autorun\\zParserExtender.dll: the player's own zParserExtender, patched and pinned
+     to the address it had during the compile (zpe_patch.py).
+  4. System\\Autorun\\FASTLOAD_EVENTS.D re-declares every `func event` handler.
+  5. Start_Gothic_fastload.bat in GAME_DIR: starts the game through cache_guard.py.
+Everything moved away is kept in GAME_DIR\\_fastload_disabled with manifest.json.
+"""
+import json
+import re
+import shutil
+import struct
+import sys
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import cache_guard  # noqa: E402
+import zpe_patch  # noqa: E402
+from gothic_formats import ENC, OP_CALL, T_FUNC, F_EXTERNAL, Dat, Vdf, dos_time, pack_tree  # noqa: E402
+
+KEEP_PARSERS = {"MENU", "MUSIC", "SFX", "CAMERA", "FIGHT"}
+SKIP_VDF = {"UNION.VDF"}
+CACHE_VDF = cache_guard.CACHE_VDF
+EVENTS_FILE = "FASTLOAD_EVENTS.D"
+LAUNCHER = "Start_Gothic_fastload.bat"
+EDITED = {
+    "_WORK/DATA/SCRIPTS/_COMPILED/GOTHIC.DAT": "_work/Data/Scripts/_compiled/GOTHIC.EDITED.DAT",
+    "_WORK/DATA/SCRIPTS/_COMPILED/PARTICLEFX.DAT": "_work/Data/Scripts/_compiled/PARTICLEFX.EDITED.DAT",
+    "_WORK/DATA/SCRIPTS/_COMPILED/VISUALFX.DAT": "_work/Data/Scripts/_compiled/VISUALFX.EDITED.DAT",
+    "_WORK/DATA/SCRIPTS/CONTENT/CUTSCENE/OU.BIN": "_work/Data/Scripts/Content/Cutscene/OU.EDITED.BIN",
+}
+META_RE = re.compile(r"META\s*\{[^}]*?Parser\s*=\s*(\w+)", re.I | re.S)
+
+
+def parser_of(name, data):
+    if name.upper().endswith(".SRC"):
+        return "GAME"
+    m = META_RE.search(data[:4000].decode(ENC, "replace"))
+    return m.group(1).upper() if m else "GAME"
+
+
+def is_strip(name, data):
+    up = name.upper()
+    if not up.startswith("SYSTEM/AUTORUN/") or not up.endswith((".D", ".SRC")):
+        return False
+    return parser_of(name, data) not in KEEP_PARSERS
+
+
+def func_block(text, header_re):
+    m = re.search(header_re, text, re.I)
+    if not m:
+        return None
+    i = text.index("{", m.end() - 1 if text[m.end() - 1] == "{" else m.end())
+    depth = 0
+    for j in range(i, len(text)):
+        if text[j] == "{":
+            depth += 1
+        elif text[j] == "}":
+            depth -= 1
+            if depth == 0:
+                k = text.find(";", j)
+                return text[m.start():k + 1]
+    raise ValueError("unbalanced braces for " + header_re)
+
+
+def collect_events(sources):
+    out = []
+    for label, text in sources:
+        clean = re.sub(r"//[^\n]*", "", text)
+        for m in re.finditer(r"func\s+(?:void\s+)?event\s+(\w+)\s*\(", clean, re.I):
+            block = func_block(clean[m.start():], r"func\s+(?:void\s+)?event\s+\w+\s*\(\s*\)\s*\{?")
+            out.append((label, m.group(1), block))
+    return out
+
+
+def rebind_func(dat):
+    """A never-called function that mentions every zParserExtender external stored in the DAT."""
+    sigs = {}
+    for line in (HERE / "zpe_sigs.txt").read_text().splitlines():
+        m = re.search(r"BEGIN(?:_EX)?\(\s*\"?(\w+)\"?\s*(?:,\s*\w+\s*)?\)\s*(.*)", line)
+        if m:
+            sigs[m.group(1).upper()] = [x.strip() for x in m.group(2).split(",") if x.strip()]
+    arg = {"INT": "0", "STR": '""', "INST": "hero", "FLT": "f"}
+    body = []
+    for s in dat.symbols:
+        if s.flags & F_EXTERNAL and s.type == T_FUNC and s.name in sigs:
+            params = sigs[s.name][1:]
+            if all(p in arg for p in params):
+                body.append(f"\t{s.name}({', '.join(arg[p] for p in params)});")
+    return ["// Never called: makes zParserExtender rebind its externals stored in the cached DAT.",
+            "func void FASTLOAD_REBIND_EXTERNALS() {", "\tvar float f;"] + body + ["};", ""]
+
+
+def fix_hook_chains(dat, raw):
+    """X_OLD calling itself instead of X_OLD_OLD (function defined three times): redirect."""
+    raw = bytearray(raw)
+    fixed = []
+    for s in dat.symbols:
+        if s.type != T_FUNC or s.flags & F_EXTERNAL or s.address is None or "." in s.name:
+            continue
+        older = dat.by_name.get(s.name.upper() + "_OLD")
+        if older is None or older.address is None:
+            continue
+        for pos, op, arg in dat.instructions(s):
+            if op == OP_CALL and arg == s.address:
+                struct.pack_into("<i", raw, dat.code_offset + pos + 1, older.address)
+                fixed.append(f"{s.name} -> {older.name}")
+    return bytes(raw), fixed
+
+
+def build(game, source):
+    data_dir, auto_dir = game / "Data", game / "System" / "Autorun"
+    dis = game / cache_guard.DIS
+    if (dis / "manifest.json").exists():
+        sys.exit("кэш уже собран: сначала выполните --undo")
+    if not (game / "System" / "Gothic2.exe").exists():
+        sys.exit("поддерживается только Gothic II: Ночь Ворона (нет System\\Gothic2.exe)")
+    if cache_guard.compile_flags_on(game):
+        sys.exit("в System\\SystemPack.ini включены CompileDat/CompileOU — выключите их (при закрытой игре)")
+    edited = {k: source / v for k, v in EDITED.items()}
+    for p in edited.values():
+        if not p.exists():
+            sys.exit(f"нет {p}\nсначала скомпилируйте скрипты с CompileDat/CompileOU = true (см. README)")
+
+    # zParserExtender: the player's own copy, patched and pinned
+    zpe_dst = auto_dir / "zParserExtender.dll"
+    if zpe_dst.exists():
+        sys.exit(r"System\Autorun\zParserExtender.dll уже есть — уберите его")
+    orig = game / "Data" / "$Templates$" / "zParserExtender.dll"
+    if not orig.exists():
+        sys.exit(f"нет {orig}\nзапустите игру один раз обычным способом: Union распакует туда плагин")
+    zdata = orig.read_bytes()
+    ver = zpe_patch.version_of(zdata)
+    if ver is None:
+        sys.exit("эта версия zParserExtender не поддерживается (нужна 1.2.0.1)")
+    gdat_path = edited["_WORK/DATA/SCRIPTS/_COMPILED/GOTHIC.DAT"]
+    dat = Dat(gdat_path)
+    base = zpe_patch.dat_base(dat)
+    zpe_bytes = zpe_patch.rebase(zpe_patch.fix(zdata), base)
+    print(f"  zParserExtender {ver}: исправлен и закреплён на {base:#x}")
+
+    manifest = {"moved": [], "created": [], "source": str(source)}
+    event_sources = []
+
+    def move(src):
+        rel = src.relative_to(game)
+        dst = dis / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dst))
+        manifest["moved"].append(str(rel))
+        print("  убран    ", rel)
+        return dst
+
+    # 1a. VDFs in Data
+    for p in sorted(data_dir.rglob("*")):
+        if p.suffix.lower() not in (".vdf", ".mod") or p.name.upper() in SKIP_VDF or p.name == CACHE_VDF:
+            continue
+        if "$templates$" in str(p).lower():
+            continue
+        try:
+            v = Vdf(p)
+        except Exception as e:
+            print("  пропущен (не читается)", p.name, e)
+            continue
+        broken = not v.files or all(n.startswith("\x1a") for n in v.files)
+        if broken and p.stat().st_size < 1_000_000:
+            raw = p.read_bytes()
+            v.close()
+            if b"func" in raw.lower() and b"AUTORUN" in raw.upper():
+                event_sources.append((p.stem, raw.decode(ENC, "replace")))
+                move(p)  # non-standard script archive
+            continue
+        strip = {n: v.read(n) for n in v.files if is_strip(n, v.read(n))}
+        if not strip:
+            v.close()
+            continue
+        for n, d in strip.items():
+            event_sources.append((Path(n).stem, d.decode(ENC, "replace")))
+        keep = {n: v.read(n) for n in v.files if n not in strip}
+        ts, comment = v.timestamp, v.comment
+        v.close()
+        move(p)
+        if keep:
+            pack_tree(keep, p, comment, ts)
+            manifest["created"].append(str(p.relative_to(game)))
+            print(f"  пересобран {p.name}: -{len(strip)} скриптов, осталось {len(keep)} файлов")
+
+    # 1b. loose System\Autorun scripts
+    for p in sorted(auto_dir.iterdir()):
+        if p.is_file() and p.suffix.lower() in (".d", ".src") and p.name.upper() != EVENTS_FILE:
+            d = p.read_bytes()
+            if parser_of(p.name, d) in KEEP_PARSERS:
+                continue
+            if p.suffix.lower() == ".src":
+                for line in d.decode(ENC, "replace").splitlines():
+                    line = line.split("//")[0].strip()
+                    if line.lower().endswith(".d") and (auto_dir / line).exists():
+                        event_sources.append((Path(line).stem, (auto_dir / line).read_bytes().decode(ENC, "replace")))
+            else:
+                event_sources.append((p.stem, d.decode(ENC, "replace")))
+            move(p)
+
+    # 2. cache VDF (newest archive date so it wins over every mod archive)
+    files = {k: v.read_bytes() for k, v in edited.items()}
+    files["_WORK/DATA/SCRIPTS/_COMPILED/GOTHIC.DAT"], fixed = fix_hook_chains(dat, files["_WORK/DATA/SCRIPTS/_COMPILED/GOTHIC.DAT"])
+    for line in fixed:
+        print("  цепочка хуков:", line)
+    out = data_dir / CACHE_VDF
+    pack_tree(files, out, "Gothic II fast load cache", dos_time(datetime(2099, 1, 1)))
+    manifest["created"].append(str(out.relative_to(game)))
+    print("  создан   ", out.name)
+
+    # 3. zParserExtender
+    zpe_dst.write_bytes(zpe_bytes)
+    manifest["created"].append(str(zpe_dst.relative_to(game)))
+    print("  создан   ", zpe_dst.name)
+
+    # 4. events
+    events = collect_events(event_sources)
+    lines = ["// Generated by build_cache.py: event handlers that a precompiled DAT cannot register.",
+             "// Each one is a verbatim copy of the original handler.", ""]
+    for label, name, block in events:
+        lines += [f"// from {label}", block, ""]
+        print(f"  событие  {name}  ({label})")
+    lines += rebind_func(dat)
+    ev = auto_dir / EVENTS_FILE
+    ev.write_bytes("\r\n".join(lines).encode(ENC))
+    manifest["created"].append(str(ev.relative_to(game)))
+    manifest["events"] = [f"{n} ({l})" for l, n, _ in events]
+
+    # 5. launcher
+    pyw = Path(sys.executable).with_name("pythonw.exe")
+    pyw = f'"{pyw}"' if pyw.exists() else "pythonw"
+    bat = game / LAUNCHER
+    bat.write_bytes(("@echo off\r\nchcp 65001 >nul\r\n"
+                     f'start "" {pyw} "{HERE / "cache_guard.py"}" launch "{game}"\r\n').encode("utf-8"))
+    manifest["created"].append(LAUNCHER)
+
+    dis.mkdir(exist_ok=True)
+    cache_guard.write_manifest(game, manifest)
+    cache_guard.stamp(game)
+    print(f"готово: убрано {len(manifest['moved'])}, событий {len(events)}. Запускайте игру через {LAUNCHER}")
+
+
+def undo(game):
+    dis = game / cache_guard.DIS
+    man = cache_guard.load_manifest(game)
+    if man is None:
+        sys.exit("кэш не собран, откатывать нечего")
+    for rel in man["created"]:
+        p = game / rel
+        if p.exists():
+            p.unlink()
+            print("  удалён   ", rel)
+    for rel in man["moved"]:
+        shutil.move(str(dis / rel), str(game / rel))
+        print("  возвращён", rel)
+    (dis / "manifest.json").unlink()
+    print("откат выполнен: игра снова компилирует скрипты сама")
+
+
+def main():
+    if sys.stdout:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if not args:
+        sys.exit(__doc__)
+    game = Path(args[0]).resolve()
+    if not (game / "Data").is_dir():
+        sys.exit("это не папка игры (нет Data)")
+    if "--undo" in sys.argv:
+        undo(game)
+        return
+    source = game
+    if "--source" in sys.argv:
+        source = Path(sys.argv[sys.argv.index("--source") + 1]).resolve()
+    build(game, source)
+
+
+if __name__ == "__main__":
+    main()

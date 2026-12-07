@@ -1,0 +1,186 @@
+"""Minimal readers/writers for Gothic VDF archives (PSVDSC_V2.00) and compiled Daedalus DATs."""
+import bisect
+import struct
+from datetime import datetime
+
+ENC = "cp1251"
+
+# ---------------- VDF ----------------
+
+HEADER_SIZE = 296
+ENTRY_SIZE = 80
+FLAG_DIR = 0x80000000
+FLAG_LAST = 0x40000000
+
+
+def dos_time(t):
+    return ((t.year - 1980) << 25) | (t.month << 21) | (t.day << 16) | (t.hour << 11) | (t.minute << 5) | (t.second // 2)
+
+
+class Vdf:
+    def __init__(self, path):
+        self.f = open(path, "rb")
+        h = self.f.read(HEADER_SIZE)
+        if len(h) != HEADER_SIZE or not h[256:272].startswith(b"PSVDSC_V2.00"):
+            self.f.close()
+            raise ValueError(f"{path}: not a PSVDSC_V2.00 archive")
+        self.comment = h[:256].decode(ENC, "replace").split("\x1a")[0].rstrip("\0 \r\n")
+        self.count, _nfiles, self.timestamp, _size, catalog, _ver = struct.unpack_from("<6I", h, 272)
+        self.f.seek(catalog)
+        raw = self.f.read(self.count * ENTRY_SIZE)
+        self.entries = [struct.unpack_from("<64sIIII", raw, i * ENTRY_SIZE) for i in range(self.count)]
+        self.files = {}
+        if self.count:
+            self._walk(0, "", set())
+
+    def _walk(self, start, prefix, seen):
+        i = start
+        while i < self.count:
+            if i in seen:
+                raise ValueError("catalog loop detected")
+            seen.add(i)
+            name, off, size, typ, _attr = self.entries[i]
+            name = name.decode(ENC, "replace").rstrip(" \0")
+            if typ & FLAG_DIR:
+                self._walk(off, prefix + name + "/", seen)
+            else:
+                self.files[prefix + name] = (off, size)
+            if typ & FLAG_LAST:
+                return
+            i += 1
+
+    def read(self, name):
+        off, size = self.files[name]
+        self.f.seek(off)
+        return self.f.read(size)
+
+    def close(self):
+        self.f.close()
+
+
+def pack_tree(files, out, comment="", timestamp=None):
+    """files: dict 'A/B/C.EXT' -> bytes. Writes an uncompressed PSVDSC_V2.00 archive."""
+    tree = {}
+    for path, data in files.items():
+        node = tree
+        parts = path.upper().replace("\\", "/").split("/")
+        for p in parts[:-1]:
+            node = node.setdefault(p, {})
+        node[parts[-1]] = data
+    entries = []  # [name, off_or_child, size, type, attr, (data)]
+
+    def emit(node):
+        start = len(entries)
+        keys = sorted(node, key=lambda k: (not isinstance(node[k], dict), k))
+        for k in keys:
+            entries.append([k, 0, 0, 0, 0])
+        for i, k in enumerate(keys):
+            e = entries[start + i]
+            last = FLAG_LAST if i == len(keys) - 1 else 0
+            if isinstance(node[k], dict):
+                e[3], e[4] = FLAG_DIR | last, 0x10
+                e[1] = emit(node[k])
+            else:
+                e[3], e[4] = last, 0x20
+                e[2] = len(node[k])
+                e.append(node[k])
+        return start
+
+    emit(tree)
+    offset = HEADER_SIZE + len(entries) * ENTRY_SIZE
+    blobs = []
+    for e in entries:
+        if not e[3] & FLAG_DIR:
+            e[1] = offset
+            blobs.append(e[5])
+            offset += e[2]
+    cat = b"".join(struct.pack("<64sIIII", e[0].encode(ENC).ljust(64, b" "), e[1], e[2], e[3], e[4])
+                   for e in entries)
+    head = comment.encode(ENC)[:256].ljust(256, b"\x1a") + b"PSVDSC_V2.00\n\r\n\r"
+    head += struct.pack("<6I", len(entries), len(blobs),
+                        timestamp if timestamp is not None else dos_time(datetime.now()),
+                        sum(len(b) for b in blobs), HEADER_SIZE, ENTRY_SIZE)
+    with open(out, "wb") as f:
+        f.write(head + cat)
+        for b in blobs:
+            f.write(b)
+
+
+# ---------------- DAT ----------------
+
+T_FLOAT, T_INT, T_STRING, T_CLASS, T_FUNC, T_PROTO, T_INST = 1, 2, 3, 4, 5, 6, 7
+F_MEMBER, F_EXTERNAL = 4, 8
+OP_CALL = 61
+OPS_WITH_ARG = (61, 62, 64, 65, 67, 75, 76, 80, 245)
+
+
+class Sym:
+    __slots__ = ("id", "name", "count", "type", "flags", "address")
+
+
+class Dat:
+    def __init__(self, path):
+        with open(path, "rb") as f:
+            self.d = f.read()
+        self.p = 1  # version byte
+        n = self.u32()
+        self.p += 4 * n  # sort table
+        self.symbols = [self.read_symbol(i) for i in range(n)]
+        size = self.u32()
+        self.code_offset = self.p
+        self.code = self.d[self.p:self.p + size]
+        if len(self.code) != size:
+            raise ValueError("truncated bytecode")
+        self.by_name = {s.name.upper(): s for s in self.symbols}
+        self.addrs = sorted({s.address for s in self.symbols
+                             if s.type in (T_FUNC, T_PROTO, T_INST) and s.address is not None
+                             and 0 <= s.address < size and not s.flags & F_EXTERNAL})
+
+    def u32(self):
+        v = struct.unpack_from("<I", self.d, self.p)[0]
+        self.p += 4
+        return v
+
+    def line(self):
+        e = self.d.index(b"\n", self.p)
+        v = self.d[self.p:e].decode(ENC, "replace")
+        self.p = e + 1
+        return v
+
+    def read_symbol(self, i):
+        s = Sym()
+        s.id = i
+        s.name = self.line() if self.u32() else f"<noname{i}>"
+        self.p += 4  # offset / return type
+        bits = self.u32()
+        s.count, s.type, s.flags = bits & 0xFFF, (bits >> 12) & 0xF, (bits >> 16) & 0x3F
+        self.p += 20  # file index, line and char ranges
+        s.address = None
+        if not s.flags & F_MEMBER:
+            if s.type in (T_FLOAT, T_INT):
+                self.p += 4 * s.count
+            elif s.type == T_STRING:
+                for _ in range(s.count):
+                    self.line()
+            elif s.type == T_CLASS:
+                self.p += 4
+            elif s.type in (T_FUNC, T_PROTO, T_INST):
+                s.address = self.u32()
+        self.p += 4  # parent
+        return s
+
+    def instructions(self, sym):
+        pc = sym.address
+        i = bisect.bisect_right(self.addrs, pc)
+        end = self.addrs[i] if i < len(self.addrs) else len(self.code)
+        c = self.code
+        while pc < end:
+            start, op = pc, c[pc]
+            pc += 1
+            arg = None
+            if op in OPS_WITH_ARG:
+                arg = struct.unpack_from("<i", c, pc)[0]
+                pc += 4
+                if op == 245:
+                    pc += 1
+            yield start, op, arg

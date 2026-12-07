@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""Guard for the fast-load cache (build_cache.py): never start the game with a stale or broken cache.
+
+  python cache_guard.py check  GAME_DIR   print every check (exit code 1 on errors)
+  python cache_guard.py stamp  GAME_DIR   remember the current state as good (build_cache.py does it)
+  python cache_guard.py launch GAME_DIR   check, start the game, watch the DLL address, tag saves
+
+Checks:
+  1. the cache was built from the latest compile (GOTHIC.EDITED.DAT unchanged);
+  2. if the compile was made in another folder: no mod there is newer than the compile and
+     the copy has the same mod files;
+  3. Data VDFs and System\\Autorun were not changed after the build (new/updated mod);
+  4. zParserExtender.dll is pinned to the address stored in the DAT, ASLR off;
+  5. SystemPack.ini has CompileDat/CompileOU off;
+  6. saves: every save slot is tagged with the cache build it was made with; saves from
+     another build or of unknown origin are reported before launch.
+At launch the real load address of zParserExtender.dll is read from the running process;
+if Windows put it elsewhere the game is stopped before the scripts run (it would crash anyway).
+"""
+import ctypes
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import time
+from ctypes import wintypes
+from pathlib import Path
+
+DIS = "_fastload_disabled"
+SAVE_TAGS = "_fastload_saves.json"
+CACHE_VDF = "zzz_fastload_cache.vdf"
+ZPE = Path("System") / "Autorun" / "zParserExtender.dll"
+EDITED = Path("_work") / "Data" / "Scripts" / "_compiled" / "GOTHIC.EDITED.DAT"
+IGNORE = {"desktop.ini", "thumbs.db"}
+ERR, WARN, OK = "ОШИБКА", "внимание", "ok"
+TITLE = "Gothic II — быстрая загрузка"
+
+
+# ---------- helpers ----------
+
+def watched_files(game):
+    data, auto = game / "Data", game / "System" / "Autorun"
+    files = [p for p in data.rglob("*") if p.suffix.lower() in (".vdf", ".mod")
+             and "$templates$" not in str(p).lower()]
+    if auto.is_dir():
+        files += [p for p in auto.rglob("*") if p.is_file()]
+    return sorted(p for p in files if p.name.lower() not in IGNORE
+                  and p.suffix.lower() not in (".log", ".ini"))
+
+
+def file_stamp(p):
+    st = p.stat()
+    return [st.st_size, int(st.st_mtime)]
+
+
+def fingerprint(game):
+    return {str(p.relative_to(game)): file_stamp(p) for p in watched_files(game)}
+
+
+def cache_id(game):
+    h = hashlib.sha1()
+    with open(game / "Data" / CACHE_VDF, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()[:12]
+
+
+def load_manifest(game):
+    p = game / DIS / "manifest.json"
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
+
+
+def write_manifest(game, man):
+    (game / DIS / "manifest.json").write_text(json.dumps(man, indent=1, ensure_ascii=False), encoding="utf-8")
+
+
+def compile_flags_on(game):
+    ini = game / "System" / "SystemPack.ini"
+    if not ini.exists():
+        return []
+    txt = ini.read_text(encoding="cp1251", errors="replace")
+    return [k for k in ("CompileDat", "CompileOU")
+            if re.search(rf"^\s*{k}\s*=\s*(true|1)\b", txt, re.I | re.M)]
+
+
+def pe_info(path):
+    d = Path(path).read_bytes()[:4096]
+    pe = int.from_bytes(d[0x3C:0x40], "little")
+    opt = pe + 24
+    return int.from_bytes(d[opt + 28:opt + 32], "little"), int.from_bytes(d[opt + 70:opt + 72], "little")
+
+
+# ---------- checks ----------
+
+def check(game, with_saves=True):
+    res = []
+    add = lambda lvl, msg: res.append((lvl, msg))  # noqa: E731
+    man = load_manifest(game)
+    if man is None:
+        add(ERR, "кэш не собран — запустите build_cache.py")
+        return res
+    source = Path(man["source"])
+
+    # 1. latest compile
+    dat = source / EDITED
+    if not dat.exists():
+        add(ERR, f"нет {dat}")
+    elif file_stamp(dat) != man.get("edited"):
+        add(ERR, "после сборки кэша скрипты компилировались заново — выполните build_cache.py --undo и соберите кэш снова")
+    else:
+        add(OK, "кэш собран из последней компиляции")
+
+    # 2. compile made in another folder
+    if source != game:
+        t = dat.stat().st_mtime if dat.exists() else 0
+        newer = [p for p in watched_files(source) if p.stat().st_mtime > t + 2]
+        if newer:
+            add(ERR, "моды в папке компиляции менялись после неё:\n      "
+                + "\n      ".join(str(p.relative_to(source)) for p in newer)
+                + "\n      скомпилируйте заново и пересоберите кэш")
+        diff = []
+        for rel in man["moved"]:
+            a, b = game / DIS / rel, source / rel
+            if not b.exists():
+                diff.append(f"{rel} (нет в {source})")
+            elif file_stamp(a) != file_stamp(b):
+                diff.append(f"{rel} (отличается)")
+        if diff:
+            add(ERR, "моды в этой папке не совпадают с теми, из которых собран кэш:\n      " + "\n      ".join(diff))
+        elif not newer:
+            add(OK, f"моды совпадают с папкой компиляции ({len(man['moved'])} файлов)")
+
+    # 3. unchanged since build
+    fp = man.get("fingerprint", {})
+    now = fingerprint(game)
+    added = sorted(set(now) - set(fp))
+    gone = sorted(set(fp) - set(now))
+    changed = sorted(k for k in set(now) & set(fp) if now[k] != fp[k])
+    if added or gone or changed:
+        lines = [f"+ {k}" for k in added] + [f"- {k}" for k in gone] + [f"~ {k}" for k in changed]
+        add(ERR, "файлы модов изменились после сборки кэша (новый мод? обновление?):\n      "
+            + "\n      ".join(lines) + "\n      выполните build_cache.py --undo, скомпилируйте заново и соберите кэш")
+    else:
+        add(OK, "файлы модов не менялись после сборки кэша")
+
+    # 4. DLL
+    zpe = game / ZPE
+    if not zpe.exists():
+        add(ERR, r"нет System\Autorun\zParserExtender.dll — игра вылетит")
+    else:
+        base, chars = pe_info(zpe)
+        if base != man.get("zpe_base"):
+            add(ERR, f"zParserExtender.dll закреплена на {base:#x}, а кэш ждёт {man.get('zpe_base', 0):#x}")
+        elif chars & 0x40:
+            add(ERR, "у zParserExtender.dll включён ASLR")
+        else:
+            add(OK, f"zParserExtender.dll закреплена на {base:#x}")
+
+    # 5. SystemPack.ini
+    on = compile_flags_on(game)
+    if on:
+        add(ERR, f"в SystemPack.ini включено {', '.join(on)} — должно быть false")
+    else:
+        add(OK, "CompileDat/CompileOU выключены")
+
+    # 6. saves
+    if with_saves:
+        cid = man.get("cache_id")
+        tags = load_tags(game)
+        foreign, unknown = [], []
+        for slot, mtime in save_slots(game).items():
+            tag = tags.get(slot)
+            if tag is None or tag["mtime"] != mtime:
+                unknown.append(slot)
+            elif tag["cache"] != cid:
+                foreign.append(f"{slot} (сборка {tag['cache']})")
+        if foreign:
+            add(WARN, "сохранения сделаны с ДРУГОЙ сборкой кэша, загружать их рискованно:\n      "
+                + "\n      ".join(foreign))
+        if unknown:
+            add(WARN, "сохранения сделаны без кэша или до него (их происхождение неизвестно):\n      "
+                + "\n      ".join(unknown))
+        if not foreign and not unknown:
+            add(OK, "все сохранения сделаны с текущей сборкой кэша")
+    return res
+
+
+# ---------- saves ----------
+
+def save_slots(game):
+    out = {}
+    saves = game / "Saves"
+    if saves.is_dir():
+        for d in saves.iterdir():
+            f = d / "SAVEDAT.SAV"
+            if d.is_dir() and d.name.lower() != "current" and f.exists():
+                out[d.name] = int(f.stat().st_mtime)
+    return out
+
+
+def load_tags(game):
+    p = game / SAVE_TAGS
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+
+
+def tag_new_saves(game, since, cid):
+    tags = load_tags(game)
+    new = []
+    for slot, mtime in save_slots(game).items():
+        if mtime >= since - 1:
+            tags[slot] = {"cache": cid, "mtime": mtime}
+            new.append(slot)
+    (game / SAVE_TAGS).write_text(json.dumps(tags, indent=1, ensure_ascii=False), encoding="utf-8")
+    return new
+
+
+def stamp(game):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from gothic_formats import Dat
+    import zpe_patch
+    man = load_manifest(game)
+    if man is None:
+        sys.exit("кэш не собран")
+    source = Path(man["source"])
+    man["fingerprint"] = fingerprint(game)
+    man["edited"] = file_stamp(source / EDITED)
+    man["zpe_base"] = zpe_patch.dat_base(Dat(source / EDITED))
+    man["cache_id"] = cache_id(game)
+    write_manifest(game, man)
+    print(f"записано: {len(man['fingerprint'])} файлов, адрес DLL {man['zpe_base']:#x}, сборка кэша {man['cache_id']}")
+
+
+# ---------- launch ----------
+
+def module_base(pid, name):
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    k32.OpenProcess.restype = wintypes.HANDLE
+    psapi.EnumProcessModulesEx.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.HMODULE),
+                                           wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.DWORD]
+    psapi.GetModuleBaseNameW.argtypes = [wintypes.HANDLE, wintypes.HMODULE, wintypes.LPWSTR, wintypes.DWORD]
+    h = k32.OpenProcess(0x0400 | 0x0010, False, pid)  # QUERY_INFORMATION | VM_READ
+    if not h:
+        return None
+    try:
+        arr = (wintypes.HMODULE * 1024)()
+        need = wintypes.DWORD()
+        if not psapi.EnumProcessModulesEx(h, arr, ctypes.sizeof(arr), ctypes.byref(need), 3):
+            return None
+        buf = ctypes.create_unicode_buffer(260)
+        for i in range(min(need.value // ctypes.sizeof(wintypes.HMODULE), 1024)):
+            psapi.GetModuleBaseNameW(h, arr[i], buf, 260)
+            if buf.value.lower() == name.lower():
+                return arr[i] or 0
+    finally:
+        k32.CloseHandle(h)
+    return None
+
+
+def msg(text, ask=False):
+    if not sys.stdout or not sys.stdout.isatty():
+        flags = (0x4 | 0x30) if ask else 0x40
+        return ctypes.windll.user32.MessageBoxW(None, text, TITLE, flags | 0x10000) == 6
+    print(text)
+    return input("Продолжить? [y/N] ").strip().lower() in ("y", "д", "yes", "да") if ask else True
+
+
+def launch(game):
+    res = check(game)
+    errs = [m for lvl, m in res if lvl == ERR]
+    warns = [m for lvl, m in res if lvl == WARN]
+    if errs:
+        msg("Кэш нельзя использовать:\n\n• " + "\n\n• ".join(errs) + "\n\nИгра не запущена.")
+        return 1
+    if warns and not msg("• " + "\n\n• ".join(warns) + "\n\nВсё равно запустить игру?", ask=True):
+        return 1
+    man = load_manifest(game)
+    want = man["zpe_base"]
+    started = time.time()
+    proc = subprocess.Popen([str(game / "System" / "Gothic2.exe")], cwd=str(game / "System"))
+    base = None
+    while proc.poll() is None and time.time() - started < 180:
+        base = module_base(proc.pid, "zParserExtender.dll")
+        if base is not None:
+            break
+        time.sleep(0.1)
+    if base is not None and base != want:
+        proc.kill()
+        msg(f"zParserExtender.dll загрузилась по адресу {base:#x} вместо {want:#x}: место в памяти было "
+            "занято. Игра остановлена до загрузки скриптов, иначе она бы вылетела. Попробуйте ещё раз.")
+        return 1
+    if base is None and proc.poll() is None:
+        msg("Не удалось увидеть zParserExtender.dll в процессе игры за 3 минуты — адрес не проверен.")
+    proc.wait()
+    tag_new_saves(game, started, man.get("cache_id"))
+    return 0
+
+
+def main():
+    if sys.stdout:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if len(sys.argv) < 3 or sys.argv[1] not in ("check", "stamp", "launch"):
+        sys.exit(__doc__)
+    game = Path(sys.argv[2]).resolve()
+    if sys.argv[1] == "stamp":
+        stamp(game)
+    elif sys.argv[1] == "launch":
+        sys.exit(launch(game))
+    else:
+        res = check(game)
+        for lvl, m in res:
+            print(f"[{lvl}] {m}")
+        sys.exit(1 if any(lvl == ERR for lvl, _ in res) else 0)
+
+
+if __name__ == "__main__":
+    main()
