@@ -89,3 +89,7 @@ python cache_guard.py check "D:\Gothic II fast"
 ## Лицензия
 
 MIT, см. `LICENSE`. Union и zParserExtender принадлежат их авторам и с этими инструментами не распространяются.
+
+## Найденные ошибки zParserExtender
+
+Описание для авторов Union: [docs/union_report_en.md](docs/union_report_en.md) (по-русски — [docs/union_report_ru.md](docs/union_report_ru.md)).
