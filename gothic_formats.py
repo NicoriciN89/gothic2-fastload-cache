@@ -115,13 +115,16 @@ OPS_WITH_ARG = (61, 62, 64, 65, 67, 75, 76, 80, 245)
 
 
 class Sym:
-    __slots__ = ("id", "name", "count", "type", "flags", "address")
+    __slots__ = ("id", "name", "count", "type", "flags", "address", "address_pos")
 
 
 class Dat:
-    def __init__(self, path):
-        with open(path, "rb") as f:
-            self.d = f.read()
+    def __init__(self, path_or_bytes):
+        if isinstance(path_or_bytes, (bytes, bytearray)):
+            self.d = bytes(path_or_bytes)
+        else:
+            with open(path_or_bytes, "rb") as f:
+                self.d = f.read()
         self.p = 1  # version byte
         n = self.u32()
         self.p += 4 * n  # sort table
@@ -155,7 +158,7 @@ class Dat:
         bits = self.u32()
         s.count, s.type, s.flags = bits & 0xFFF, (bits >> 12) & 0xF, (bits >> 16) & 0x3F
         self.p += 20  # file index, line and char ranges
-        s.address = None
+        s.address = s.address_pos = None
         if not s.flags & F_MEMBER:
             if s.type in (T_FLOAT, T_INT):
                 self.p += 4 * s.count
@@ -165,6 +168,7 @@ class Dat:
             elif s.type == T_CLASS:
                 self.p += 4
             elif s.type in (T_FUNC, T_PROTO, T_INST):
+                s.address_pos = self.p
                 s.address = self.u32()
         self.p += 4  # parent
         return s

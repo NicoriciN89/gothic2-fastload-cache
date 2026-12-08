@@ -217,7 +217,7 @@ def tag_new_saves(game, since, cid):
 
 def stamp(game):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from gothic_formats import Dat
+    from gothic_formats import Dat, Vdf
     import zpe_patch
     man = load_manifest(game)
     if man is None:
@@ -225,7 +225,9 @@ def stamp(game):
     source = Path(man["source"])
     man["fingerprint"] = fingerprint(game)
     man["edited"] = file_stamp(source / EDITED)
-    man["zpe_base"] = zpe_patch.dat_base(Dat(source / EDITED))
+    v = Vdf(game / "Data" / CACHE_VDF)  # the cached DAT (zParserExtender addresses retargeted)
+    man["zpe_base"] = zpe_patch.dat_base(Dat(v.read("_WORK/DATA/SCRIPTS/_COMPILED/GOTHIC.DAT")))
+    v.close()
     man["cache_id"] = cache_id(game)
     write_manifest(game, man)
     print(f"записано: {len(man['fingerprint'])} файлов, адрес DLL {man['zpe_base']:#x}, сборка кэша {man['cache_id']}")
@@ -233,13 +235,20 @@ def stamp(game):
 
 # ---------- launch ----------
 
-def module_base(pid, name):
+class MODULEINFO(ctypes.Structure):
+    _fields_ = [("base", ctypes.c_void_p), ("size", wintypes.DWORD), ("entry", ctypes.c_void_p)]
+
+
+def modules(pid):
+    """[(name, base, size)] of every module loaded in process pid, or None if not readable yet."""
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     psapi = ctypes.WinDLL("psapi", use_last_error=True)
     k32.OpenProcess.restype = wintypes.HANDLE
     psapi.EnumProcessModulesEx.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.HMODULE),
                                            wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.DWORD]
     psapi.GetModuleBaseNameW.argtypes = [wintypes.HANDLE, wintypes.HMODULE, wintypes.LPWSTR, wintypes.DWORD]
+    psapi.GetModuleInformation.argtypes = [wintypes.HANDLE, wintypes.HMODULE, ctypes.POINTER(MODULEINFO),
+                                           wintypes.DWORD]
     h = k32.OpenProcess(0x0400 | 0x0010, False, pid)  # QUERY_INFORMATION | VM_READ
     if not h:
         return None
@@ -248,14 +257,29 @@ def module_base(pid, name):
         need = wintypes.DWORD()
         if not psapi.EnumProcessModulesEx(h, arr, ctypes.sizeof(arr), ctypes.byref(need), 3):
             return None
+        out = []
         buf = ctypes.create_unicode_buffer(260)
         for i in range(min(need.value // ctypes.sizeof(wintypes.HMODULE), 1024)):
             psapi.GetModuleBaseNameW(h, arr[i], buf, 260)
-            if buf.value.lower() == name.lower():
-                return arr[i] or 0
+            mi = MODULEINFO()
+            psapi.GetModuleInformation(h, arr[i], ctypes.byref(mi), ctypes.sizeof(mi))
+            out.append((buf.value, mi.base or 0, mi.size))
+        return out
     finally:
         k32.CloseHandle(h)
+
+
+def module_base(pid, name):
+    for n, base, _ in modules(pid) or []:
+        if n.lower() == name.lower():
+            return base
     return None
+
+
+def image_size(path):
+    d = Path(path).read_bytes()[:4096]
+    opt = int.from_bytes(d[0x3C:0x40], "little") + 24
+    return int.from_bytes(d[opt + 56:opt + 60], "little")
 
 
 def msg(text, ask=False):
@@ -286,9 +310,19 @@ def launch(game):
             break
         time.sleep(0.1)
     if base is not None and base != want:
+        mods = modules(proc.pid) or []
         proc.kill()
+        end = want + image_size(game / ZPE)
+        busy = [f"{n} ({b:#x}-{b + s:#x})" for n, b, s in mods
+                if b < end and want < b + s and n.lower() != "zparserextender.dll"]
+        log = game / "_fastload_launch.log"
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S") + f" zParserExtender at {base:#x}, want {want:#x}\n")
+            for n, b, s in sorted(mods, key=lambda m: m[1]):
+                f.write(f"    {b:#010x}-{b + s:#010x} {n}\n")
         msg(f"zParserExtender.dll загрузилась по адресу {base:#x} вместо {want:#x}: место в памяти было "
-            "занято. Игра остановлена до загрузки скриптов, иначе она бы вылетела. Попробуйте ещё раз.")
+            f"занято{(': ' + ', '.join(busy)) if busy else ''}. Игра остановлена до загрузки скриптов, "
+            f"иначе она бы вылетела. Попробуйте ещё раз (список модулей — в {log.name}).")
         return 1
     if base is None and proc.poll() is None:
         msg("Не удалось увидеть zParserExtender.dll в процессе игры за 3 минуты — адрес не проверен.")
