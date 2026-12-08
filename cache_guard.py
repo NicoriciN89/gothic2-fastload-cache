@@ -4,6 +4,7 @@
   python cache_guard.py check  GAME_DIR   print every check (exit code 1 on errors)
   python cache_guard.py stamp  GAME_DIR   remember the current state as good (build_cache.py does it)
   python cache_guard.py launch GAME_DIR   check, start the game, watch the DLL address, tag saves
+                                          (a stale cache is rebuilt on request, see rebuild())
 
 Checks:
   1. the cache was built from the latest compile (GOTHIC.EDITED.DAT unchanged);
@@ -17,6 +18,7 @@ Checks:
 At launch the real load address of zParserExtender.dll is read from the running process;
 if Windows put it elsewhere the game is stopped before the scripts run (it would crash anyway).
 """
+import contextlib
 import ctypes
 import hashlib
 import json
@@ -24,6 +26,7 @@ import re
 import subprocess
 import sys
 import time
+import traceback
 from ctypes import wintypes
 from pathlib import Path
 
@@ -34,6 +37,7 @@ ZPE = Path("System") / "Autorun" / "zParserExtender.dll"
 EDITED = Path("_work") / "Data" / "Scripts" / "_compiled" / "GOTHIC.EDITED.DAT"
 IGNORE = {"desktop.ini", "thumbs.db"}
 ERR, WARN, OK = "ОШИБКА", "внимание", "ok"
+STALE = "УСТАРЕЛ"  # an error that a rebuild fixes (see rebuild())
 TITLE = "Gothic II — быстрая загрузка"
 
 
@@ -59,10 +63,25 @@ def fingerprint(game):
 
 
 def cache_id(game):
-    h = hashlib.sha1()
-    with open(game / "Data" / CACHE_VDF, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
+    """Id of the cache build, from what the cached files mean to the game (gothic_formats.dat_digest):
+    two compiles of the same scripts give the same id, so saves are not reported as foreign after
+    a rebuild with unchanged mods."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from gothic_formats import Vdf, dat_digest, ou_body
+    h = hashlib.sha1(b"fastload-id-2")
+    v = Vdf(game / "Data" / CACHE_VDF)
+    try:
+        for name in sorted(v.files):
+            data = v.read(name)
+            h.update(name.encode() + b"\0")
+            if name.endswith(".DAT"):
+                dat_digest(data, h)
+            elif name.endswith("OU.BIN"):
+                h.update(ou_body(data))
+            else:
+                h.update(data)
+    finally:
+        v.close()
     return h.hexdigest()[:12]
 
 
@@ -98,16 +117,16 @@ def check(game, with_saves=True):
     add = lambda lvl, msg: res.append((lvl, msg))  # noqa: E731
     man = load_manifest(game)
     if man is None:
-        add(ERR, "кэш не собран — запустите build_cache.py")
+        add(STALE, "кэш не собран — запустите build_cache.py")
         return res
     source = Path(man["source"])
 
     # 1. latest compile
     dat = source / EDITED
     if not dat.exists():
-        add(ERR, f"нет {dat}")
+        add(STALE, f"нет {dat}")
     elif file_stamp(dat) != man.get("edited"):
-        add(ERR, "после сборки кэша скрипты компилировались заново — выполните build_cache.py --undo и соберите кэш снова")
+        add(STALE, "после сборки кэша скрипты компилировались заново — выполните build_cache.py --undo и соберите кэш снова")
     else:
         add(OK, "кэш собран из последней компиляции")
 
@@ -116,7 +135,7 @@ def check(game, with_saves=True):
         t = dat.stat().st_mtime if dat.exists() else 0
         newer = [p for p in watched_files(source) if p.stat().st_mtime > t + 2]
         if newer:
-            add(ERR, "моды в папке компиляции менялись после неё:\n      "
+            add(STALE, "моды в папке компиляции менялись после неё:\n      "
                 + "\n      ".join(str(p.relative_to(source)) for p in newer)
                 + "\n      скомпилируйте заново и пересоберите кэш")
         diff = []
@@ -127,7 +146,7 @@ def check(game, with_saves=True):
             elif file_stamp(a) != file_stamp(b):
                 diff.append(f"{rel} (отличается)")
         if diff:
-            add(ERR, "моды в этой папке не совпадают с теми, из которых собран кэш:\n      " + "\n      ".join(diff))
+            add(STALE, "моды в этой папке не совпадают с теми, из которых собран кэш:\n      " + "\n      ".join(diff))
         elif not newer:
             add(OK, f"моды совпадают с папкой компиляции ({len(man['moved'])} файлов)")
 
@@ -139,7 +158,7 @@ def check(game, with_saves=True):
     changed = sorted(k for k in set(now) & set(fp) if now[k] != fp[k])
     if added or gone or changed:
         lines = [f"+ {k}" for k in added] + [f"- {k}" for k in gone] + [f"~ {k}" for k in changed]
-        add(ERR, "файлы модов изменились после сборки кэша (новый мод? обновление?):\n      "
+        add(STALE, "файлы модов изменились после сборки кэша (новый мод? обновление?):\n      "
             + "\n      ".join(lines) + "\n      выполните build_cache.py --undo, скомпилируйте заново и соберите кэш")
     else:
         add(OK, "файлы модов не менялись после сборки кэша")
@@ -290,13 +309,133 @@ def msg(text, ask=False):
     return input("Продолжить? [y/N] ").strip().lower() in ("y", "д", "yes", "да") if ask else True
 
 
-def launch(game):
+# ---------- automatic rebuild ----------
+
+COMPILE_KEYS = ("CompileDat", "CompileOU")
+EDITED_ALL = [Path("_work") / "Data" / "Scripts" / "_compiled" / n
+              for n in ("GOTHIC.EDITED.DAT", "PARTICLEFX.EDITED.DAT", "VISUALFX.EDITED.DAT")] + \
+             [Path("_work") / "Data" / "Scripts" / "Content" / "Cutscene" / "OU.EDITED.BIN"]
+COMPILE_TIMEOUT = 60 * 60   # seconds
+SETTLE = 15                 # the compiled files must stay unchanged this long before the game is closed
+
+
+def set_compile_flags(game, on):
+    """Switch CompileDat/CompileOU in SystemPack.ini (the game must be closed: Union rewrites the
+    file on exit). Returns False and changes nothing if a key is missing."""
+    ini = game / "System" / "SystemPack.ini"
+    raw = ini.read_bytes()
+    val = b"true" if on else b"false"
+    for k in COMPILE_KEYS:
+        raw, n = re.subn(rb"(?im)^([ \t]*" + k.encode() + rb"[ \t]*=[ \t]*)\w+", lambda m: m.group(1) + val, raw)
+        if n == 0:
+            return False
+    ini.write_bytes(raw)
+    return True
+
+
+def game_running():
+    out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq Gothic2.exe", "/NH"], capture_output=True,
+                         text=True, errors="replace", creationflags=0x08000000).stdout
+    return "gothic2.exe" in out.lower()
+
+
+def wait_compile(game, proc, started):
+    """Wait until the compile has written every *.EDITED.* file and they stopped changing.
+    True when they are all newer than `started`."""
+    files = [game / p for p in EDITED_ALL]
+    last, since = None, 0.0
+    while time.time() - started < COMPILE_TIMEOUT:
+        st = [(f.stat().st_mtime, f.stat().st_size) if f.exists() else None for f in files]
+        done = all(x and x[0] > started for x in st)
+        if proc.poll() is not None:
+            return done
+        if done:
+            if st != last:
+                last, since = st, time.time()
+            elif time.time() - since >= SETTLE:
+                return True
+        time.sleep(1)
+    return False
+
+
+def short_reason(r):
+    """Drop the manual instructions from a check message and cap long file lists."""
+    r = re.split(r"\s+—\s+выполните|\n\s+(?:выполните|скомпилируйте)", r)[0]
+    lines = r.split("\n")
+    return "\n".join(lines[:12] + ([f"      … и ещё {len(lines) - 12}"] if len(lines) > 12 else []))
+
+
+def rebuild(game, reasons):
+    """Compile the scripts once in this folder (CompileDat/CompileOU), then rebuild the cache.
+    True when the cache is ready. On failure the folder is left as a normal (uncached) game."""
+    if not msg("Кэш нужно пересобрать:\n\n• " + "\n\n• ".join(map(short_reason, reasons)) +
+               "\n\nПересобрать автоматически?\n\nИгра один раз запустится обычным способом и скомпилирует "
+               "скрипты: 10–15 минут, на экране будет заставка загрузки. Ничего не нажимайте. Когда "
+               "компиляция закончится, лаунчер сам закроет игру, соберёт кэш и запустит её уже быстро.",
+               ask=True):
+        return False
+    if game_running():
+        msg("Сначала закройте игру (Gothic2.exe), потом запустите лаунчер ещё раз.")
+        return False
+    if not set_compile_flags(game, False):
+        msg(r"В System\SystemPack.ini нет ключей CompileDat/CompileOU — автоматическая пересборка "
+            "невозможна. Соберите кэш вручную (см. README).")
+        return False
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import build_cache
+    log = game / "_fastload_rebuild.log"
+    bat = game / build_cache.LAUNCHER
+    bat_bytes = bat.read_bytes() if bat.exists() else None
+    with open(log, "a", encoding="utf-8") as f, contextlib.redirect_stdout(f):
+        print(time.strftime("%Y-%m-%d %H:%M:%S"), "пересборка кэша")
+        for r in reasons:
+            print("  причина:", short_reason(r))
+        fail = None
+        try:
+            if load_manifest(game) is not None:
+                build_cache.undo(game)
+            if bat_bytes is not None:
+                bat.write_bytes(bat_bytes)  # keep the launcher, so a failed rebuild can be retried
+            if not set_compile_flags(game, True):
+                raise SystemExit("не удалось включить CompileDat/CompileOU")
+            print("  компиляция...")
+            started = time.time()
+            proc = subprocess.Popen([str(game / "System" / "Gothic2.exe")], cwd=str(game / "System"))
+            try:
+                ok = wait_compile(game, proc, started)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+                set_compile_flags(game, False)
+            print(f"  компиляция {'готова' if ok else 'НЕ завершилась'} за {int(time.time() - started)} с")
+            if not ok:
+                raise SystemExit("компиляция не завершилась: игра закрылась раньше, или прошло больше "
+                                 f"{COMPILE_TIMEOUT // 60} минут")
+            build_cache.build(game, game)
+        except SystemExit as e:
+            fail = str(e.code if e.code is not None else e)
+        except Exception:
+            fail = traceback.format_exc()
+        if fail:
+            print("  ОШИБКА:", fail)
+    if fail:
+        msg(f"Пересборка не удалась:\n\n{fail.strip()[-600:]}\n\nКопия осталась обычной игрой без кэша "
+            f"(скрипты компилируются при каждом запуске). Подробности — в {log.name}.")
+        return False
+    return True
+
+
+def launch(game, rebuilt=False):
     res = check(game)
     errs = [m for lvl, m in res if lvl == ERR]
+    stale = [m for lvl, m in res if lvl == STALE]
     warns = [m for lvl, m in res if lvl == WARN]
-    if errs:
-        msg("Кэш нельзя использовать:\n\n• " + "\n\n• ".join(errs) + "\n\nИгра не запущена.")
+    if errs or (stale and rebuilt):
+        msg("Кэш нельзя использовать:\n\n• " + "\n\n• ".join(stale + errs) + "\n\nИгра не запущена.")
         return 1
+    if stale:
+        return launch(game, rebuilt=True) if rebuild(game, stale) else 1
     if warns and not msg("• " + "\n\n• ".join(warns) + "\n\nВсё равно запустить игру?", ask=True):
         return 1
     man = load_manifest(game)
@@ -345,7 +484,7 @@ def main():
         res = check(game)
         for lvl, m in res:
             print(f"[{lvl}] {m}")
-        sys.exit(1 if any(lvl == ERR for lvl, _ in res) else 0)
+        sys.exit(1 if any(lvl in (ERR, STALE) for lvl, _ in res) else 0)
 
 
 if __name__ == "__main__":

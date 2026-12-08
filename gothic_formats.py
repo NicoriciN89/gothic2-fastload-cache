@@ -188,3 +188,57 @@ class Dat:
                 if op == 245:
                     pc += 1
             yield start, op, arg
+
+
+def dat_digest(data, h):
+    """Feed hashlib object h with what a DAT means to the game, skipping what differs between two
+    compiles of the same scripts: addresses of externals (re-bound by name at load), the
+    offset field of instances (a heap pointer), the unused upper bits of the bit field and the
+    debug fields (file, lines, chars), which hold uninitialised memory for generated symbols."""
+    p = 1
+    u32 = lambda q: struct.unpack_from("<I", data, q)[0]  # noqa: E731
+    n = u32(p)
+    p += 4 + 4 * n
+    h.update(struct.pack("<I", n))
+    for _ in range(n):
+        named = u32(p)
+        p += 4
+        if named:
+            e = data.index(b"\n", p)
+            h.update(data[p:e + 1])
+            p = e + 1
+        else:
+            h.update(b"\0")
+        offset, bits = u32(p), u32(p + 4)
+        p += 28
+        typ, flags, count = (bits >> 12) & 0xF, (bits >> 16) & 0x3F, bits & 0xFFF
+        h.update(struct.pack("<II", bits & 0x3FFFFF, 0 if typ == T_INST else offset))
+        if not flags & F_MEMBER:
+            if typ in (T_FLOAT, T_INT):
+                h.update(data[p:p + 4 * count])
+                p += 4 * count
+            elif typ == T_STRING:
+                for _ in range(count):
+                    e = data.index(b"\n", p)
+                    h.update(data[p:e + 1])
+                    p = e + 1
+            elif typ == T_CLASS:
+                h.update(data[p:p + 4])
+                p += 4
+            elif typ in (T_FUNC, T_PROTO, T_INST):
+                if not flags & F_EXTERNAL:
+                    h.update(data[p:p + 4])
+                p += 4
+        h.update(data[p:p + 4])  # parent
+        p += 4
+    size = u32(p)
+    h.update(data[p:p + 4 + size])
+    if p + 4 + size != len(data):
+        raise ValueError("unexpected data after the bytecode")
+
+
+def ou_body(data):
+    """OU.BIN without its archive header (compile date, user name) and the absolute offset that
+    follows it (its value depends on the header length)."""
+    e = data.find(b"\nEND\n")
+    return data[e + 5 + 12:] if e >= 0 else data
