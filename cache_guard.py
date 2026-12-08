@@ -119,6 +119,9 @@ def check(game, with_saves=True):
     if man is None:
         add(STALE, "кэш не собран — запустите build_cache.py")
         return res
+    if man.get("incomplete"):
+        add(STALE, "прошлая сборка кэша прервалась — выполните build_cache.py --undo и соберите кэш снова")
+        return res
     source = Path(man["source"])
 
     # 1. latest compile
@@ -417,11 +420,20 @@ def rebuild(game, reasons):
             fail = str(e.code if e.code is not None else e)
         except Exception:
             fail = traceback.format_exc()
+        state = "Копия осталась обычной игрой без кэша (скрипты компилируются при каждом запуске)."
         if fail:
             print("  ОШИБКА:", fail)
+            if load_manifest(game) is not None:  # the build stopped half way: put everything back
+                try:
+                    build_cache.undo(game)
+                    if bat_bytes is not None:
+                        bat.write_bytes(bat_bytes)
+                except BaseException as e:  # noqa: BLE001 (sys.exit inside undo)
+                    print("  откат не удался:", e)
+                    state = ("Откат тоже не удался: закройте игру и запустите лаунчер ещё раз, "
+                             "он предложит пересборку и сначала всё вернёт.")
     if fail:
-        msg(f"Пересборка не удалась:\n\n{fail.strip()[-600:]}\n\nКопия осталась обычной игрой без кэша "
-            f"(скрипты компилируются при каждом запуске). Подробности — в {log.name}.")
+        msg(f"Пересборка не удалась:\n\n{fail.strip()[-600:]}\n\n{state} Подробности — в {log.name}.")
         return False
     return True
 
@@ -470,6 +482,20 @@ def launch(game, rebuilt=False):
     return 0
 
 
+def single_instance(game):
+    """Lock held for the life of this process (Windows drops it when the process ends).
+    Returns the open lock file, or None when another launcher holds it."""
+    import msvcrt
+    f = open(game / "_fastload_launch.lock", "a+")
+    f.seek(0)
+    try:
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
 def main():
     if sys.stdout:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -479,6 +505,10 @@ def main():
     if sys.argv[1] == "stamp":
         stamp(game)
     elif sys.argv[1] == "launch":
+        lock = single_instance(game)
+        if lock is None:
+            msg("Лаунчер уже работает: идёт игра или пересборка кэша. Дождитесь, пока он закончит.")
+            sys.exit(1)
         sys.exit(launch(game))
     else:
         res = check(game)
