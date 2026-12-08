@@ -4,6 +4,7 @@
   python cache_guard.py check  GAME_DIR   print every check (exit code 1 on errors)
   python cache_guard.py stamp  GAME_DIR   remember the current state as good (build_cache.py does it)
   python cache_guard.py launch GAME_DIR   check, start the game, watch the DLL address, tag saves
+  python cache_guard.py setup  GAME_DIR   first install (install.bat): write the launcher and start it
                                           (a stale cache is rebuilt on request, see rebuild())
 
 Checks:
@@ -22,6 +23,7 @@ import contextlib
 import ctypes
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -324,14 +326,22 @@ SETTLE = 15                 # the compiled files must stay unchanged this long b
 
 def set_compile_flags(game, on):
     """Switch CompileDat/CompileOU in SystemPack.ini (the game must be closed: Union rewrites the
-    file on exit). Returns False and changes nothing if a key is missing."""
+    file on exit). A missing key is added to [ZPARSE_EXTENDER] (Union writes both keys there on its
+    first exit, so this only matters for a game that never ran). False if there is no ini at all."""
     ini = game / "System" / "SystemPack.ini"
+    if not ini.exists():
+        return False
     raw = ini.read_bytes()
     val = b"true" if on else b"false"
     for k in COMPILE_KEYS:
         raw, n = re.subn(rb"(?im)^([ \t]*" + k.encode() + rb"[ \t]*=[ \t]*)\w+", lambda m: m.group(1) + val, raw)
         if n == 0:
-            return False
+            line = k.encode() + b" = " + val + b"\r\n"
+            m = re.search(rb"(?im)^[ \t]*\[ZPARSE_EXTENDER\][^\n]*\n", raw)
+            if m:
+                raw = raw[:m.end()] + line + raw[m.end():]
+            else:
+                raw = raw.rstrip(b"\r\n") + b"\r\n\r\n[ZPARSE_EXTENDER]\r\n" + line
     ini.write_bytes(raw)
     return True
 
@@ -381,8 +391,8 @@ def rebuild(game, reasons):
         msg("Сначала закройте игру (Gothic2.exe), потом запустите лаунчер ещё раз.")
         return False
     if not set_compile_flags(game, False):
-        msg(r"В System\SystemPack.ini нет ключей CompileDat/CompileOU — автоматическая пересборка "
-            "невозможна. Соберите кэш вручную (см. README).")
+        msg(r"Нет System\SystemPack.ini — это не игра с Union, или её ни разу не запускали. "
+            "Запустите её один раз обычным способом.")
         return False
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import build_cache
@@ -482,6 +492,31 @@ def launch(game, rebuilt=False):
     return 0
 
 
+def setup(game):
+    """First install, for install.bat: check the folder, write the launcher and start it.
+    The launcher then finds no cache and offers to build it (compile once, then build)."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import build_cache
+    if sys.version_info < (3, 8):
+        sys.exit("нужен Python 3.8 или новее")
+    if not (game / "System" / "Gothic2.exe").exists() or not (game / "Data").is_dir():
+        sys.exit(f"{game}\nэто не папка Gothic II: Ночь Ворона (нет System\\Gothic2.exe или Data).\n"
+                 "Перетащите на install.bat саму папку копии игры.")
+    if not (game / "System" / "SystemPack.ini").exists():
+        sys.exit("нет System\\SystemPack.ini: не установлен Union, или игру ни разу не запускали. "
+                 "Запустите её один раз обычным способом.")
+    if load_manifest(game) is None:
+        print(f"Папка: {game}")
+        print("Кэш делается только на КОПИИ игры: основную игру и её сохранения сюда не используйте.")
+        if input("Это копия игры? Продолжить? [y/N] ").strip().lower() not in ("y", "д", "yes", "да"):
+            return 1
+    bat = build_cache.write_launcher(game)
+    print(f"Создан {bat.name}. Дальше всё идёт в окнах лаунчера: он предложит собрать кэш.")
+    print(f"Потом запускайте игру через {bat.name} в папке копии.")
+    os.startfile(str(bat))
+    return 0
+
+
 def single_instance(game):
     """Lock held for the life of this process (Windows drops it when the process ends).
     Returns the open lock file, or None when another launcher holds it."""
@@ -499,9 +534,11 @@ def single_instance(game):
 def main():
     if sys.stdout:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    if len(sys.argv) < 3 or sys.argv[1] not in ("check", "stamp", "launch"):
+    if len(sys.argv) < 3 or sys.argv[1] not in ("check", "stamp", "launch", "setup"):
         sys.exit(__doc__)
     game = Path(sys.argv[2]).resolve()
+    if sys.argv[1] == "setup":
+        sys.exit(setup(game))
     if sys.argv[1] == "stamp":
         stamp(game)
     elif sys.argv[1] == "launch":

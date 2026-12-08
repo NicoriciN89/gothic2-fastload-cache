@@ -283,17 +283,23 @@ def build(game, source):
     manifest["events"] = [f"{n} ({l})" for l, n in events]
 
     # 5. launcher
-    pyw = Path(sys.executable).with_name("pythonw.exe")
-    pyw = f'"{pyw}"' if pyw.exists() else "pythonw"
-    bat = game / LAUNCHER
     created(LAUNCHER)
-    bat.write_bytes(("@echo off\r\nchcp 65001 >nul\r\n"
-                     f'start "" {pyw} "{HERE / "cache_guard.py"}" launch "{game}"\r\n').encode("utf-8"))
+    write_launcher(game)
 
     del manifest["incomplete"]
     save()
     cache_guard.stamp(game)
     print(f"готово: убрано {len(manifest['moved'])}, событий {len(events)}. Запускайте игру через {LAUNCHER}")
+
+
+def write_launcher(game):
+    """GAME_DIR\\Start_Gothic_fastload.bat: starts the game through cache_guard.py (no console)."""
+    pyw = Path(sys.executable).with_name("pythonw.exe")
+    pyw = f'"{pyw}"' if pyw.exists() else "pythonw"
+    bat = game / LAUNCHER
+    bat.write_bytes(("@echo off\r\nchcp 65001 >nul\r\n"
+                     f'start "" {pyw} "{HERE / "cache_guard.py"}" launch "{game}"\r\n').encode("utf-8"))
+    return bat
 
 
 def undo(game):
