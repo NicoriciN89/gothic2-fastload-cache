@@ -7,6 +7,9 @@ echo Drag the folder of your Gothic II COPY onto install.bat, or paste its path 
 set /p "GAME=Game copy folder: "
 :havegame
 set "GAME=%GAME:"=%"
+rem The release zip "with-python" carries the official embeddable Python in .\python
+set PY="%~dp0python\python.exe"
+if exist "%~dp0python\python.exe" goto run
 set "PY=python"
 python --version >nul 2>nul && goto run
 set "PY=py -3"
