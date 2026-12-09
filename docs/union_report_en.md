@@ -22,7 +22,7 @@ I tried saving the result with `CompileDat = true` / `CompileOU = true` and load
 
 ### Bug 2. With a triple definition, `X_OLD` calls itself in the saved DAT
 
-**What happens.** Two mods hook the same stock function X. The chain is: stock → `X_OLD_OLD`, first hook → `X_OLD`, last hook → `X`. In memory (normal compilation) everything works. But in the saved GOTHIC.EDITED.DAT the CALL inside `X_OLD` points to `X_OLD` itself instead of `X_OLD_OLD`. Result: endless recursion and a stack-overflow crash.
+**What happens.** Two mods hook the same stock function X. The chain is: stock → `X_OLD_OLD`, first hook → `X_OLD`, last hook → `X`. The CALL inside `X_OLD` points to `X_OLD` itself instead of `X_OLD_OLD`. (Correction, 2026-12-09: this is not caused by saving. A memory dump of the parser in the normal, non-cached game has the same self-call; the bytecode is identical to GOTHIC.EDITED.DAT.) Result: endless recursion and a stack-overflow crash.
 
 **Affected in my setup:** B_CountStealAsMoney (crash on a second pickpocket), RX_GetThieftChance, Spell_Logic_SumKhub, Spell_Logic_SummonCrait.
 
