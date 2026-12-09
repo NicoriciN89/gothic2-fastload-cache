@@ -5,6 +5,7 @@
   python cache_guard.py stamp  GAME_DIR   remember the current state as good (build_cache.py does it)
   python cache_guard.py launch GAME_DIR   check, start the game, watch the DLL address, tag saves
   python cache_guard.py setup  GAME_DIR   first install (install.bat): write the launcher and start it
+  python cache_guard.py setup             setup the game copy the tools lie in (or a folder asked for)
                                           (a stale cache is rebuilt on request, see rebuild())
 
 Checks:
@@ -492,6 +493,37 @@ def launch(game, rebuilt=False):
     return 0
 
 
+def is_game(p):
+    return (p / "System" / "Gothic2.exe").is_file() and (p / "Data").is_dir()
+
+
+def tools_game():
+    """The game folder the tools were unpacked into (the tools folder itself or up to 3 levels above it)."""
+    here = Path(__file__).resolve().parent
+    for p in [here, *list(here.parents)[:3]]:
+        if is_game(p):
+            return p
+    return None
+
+
+def install():
+    """install.bat without arguments: install the cache into the game copy the tools were unpacked into,
+    or into a folder dropped into the console. Making the copy is up to the player."""
+    if game_running():
+        sys.exit("игра запущена (Gothic2.exe) — закройте её и запустите install.bat снова")
+    print("Быстрая загрузка Gothic II: установка кэша.\n"
+          "Кэш ставится только в КОПИЮ игры: скопируйте папку игры целиком, распакуйте этот архив в копию\n"
+          "и запустите install.bat оттуда. Основную игру не трогайте.\n")
+    game = tools_game()
+    if game is None:
+        s = input("Перетащите в это окно папку КОПИИ игры (где лежат System и Data) и нажмите Enter: ")
+        s = s.strip().strip('"').strip()
+        if not s:
+            return 1
+        game = Path(s)
+    return setup(game.resolve())
+
+
 def setup(game):
     """First install, for install.bat: check the folder, write the launcher and start it.
     The launcher then finds no cache and offers to build it (compile once, then build)."""
@@ -508,6 +540,8 @@ def setup(game):
     if load_manifest(game) is None:
         print(f"Папка: {game}")
         print("Кэш делается только на КОПИИ игры: основную игру и её сохранения сюда не используйте.")
+        if "steamapps" in (x.lower() for x in game.parts):
+            print("ВНИМАНИЕ: папка лежит в библиотеке Steam — похоже, это ОСНОВНАЯ игра, а не копия.")
         if input("Это копия игры? Продолжить? [y/N] ").strip().lower() not in ("y", "д", "yes", "да"):
             return 1
     bat = build_cache.write_launcher(game)
@@ -534,6 +568,8 @@ def single_instance(game):
 def main():
     if sys.stdout:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if sys.argv[1:] == ["setup"]:
+        sys.exit(install())
     if len(sys.argv) < 3 or sys.argv[1] not in ("check", "stamp", "launch", "setup"):
         sys.exit(__doc__)
     game = Path(sys.argv[2]).resolve()
