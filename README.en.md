@@ -1,0 +1,70 @@
+# Fast startup for Gothic II with Union add-ons
+
+[Русская версия](README.md)
+
+With New Balance, Ethernal Breeze, QuestPack and other script add-ons installed, zParserExtender recompiles all their scripts on every launch. This takes several minutes, and the window shows "not responding" the whole time.
+
+These tools compile the scripts **once** (`CompileDat` / `CompileOU`) and then load the precompiled result. With them, the game reaches the main menu in seconds. If you change any mod, the cache is no longer used, and the launcher offers to rebuild it automatically.
+
+> ⚠️ **This is an experiment.** It is supported neither by the mod authors nor by the Union authors. Use it only on a **separate copy of the game**, and play your main playthrough in the normal build. Do not move savegames between the copy and the normal game.
+
+## Requirements
+
+- Gothic II: Night of the Raven with Union. Tested with the zParserExtender built into Union (release Union.vdf, DLL built 2022-06-23; FileVersion field 1.2.0.1). With any other build, `build_cache.py` refuses to run.
+- Python. The `…-with-python-mini.zip` release archive already contains the official embeddable Python from python.org, and nothing is installed system-wide. With the plain archive you need Python 3.8+ on PATH.
+- Free disk space for a copy of the game.
+
+## Install
+
+1. **Copy the whole game folder**, e.g. to `D:\Gothic II fast`. Do not touch the original game: the cache goes into the copy only.
+2. **Unpack the release archive** and **drag the copy folder onto `install.bat`**. When asked "is this a copy?", answer **y**.
+3. The launcher says the cache needs to be built. Click **Yes** and **leave the PC alone for 15–20 minutes**. During that time:
+   - the copy compiles the scripts once;
+   - the game closes by itself;
+   - the cache is built;
+   - the game starts again, this time fast.
+4. From then on, start the game with **`Start_Gothic_fastload.bat`** in the copy folder.
+
+If anything fails, the copy stays a normal game, and `Start_Gothic_fastload.bat` offers to try again on the next launch.
+
+To undo everything: `python build_cache.py "D:\Gothic II fast" --undo`.
+
+## What `build_cache.py` does
+
+- **Removes the add-ons' game scripts** from the VDFs in `Data` and from `System\Autorun`. Otherwise Union would compile them again on top of the cache. Menu and music scripts stay. Everything removed goes to `_fastload_disabled` with a `manifest.json` for `--undo`.
+- **Adds `Data\zzz_fastload_cache.vdf`** with the precompiled GOTHIC/PARTICLEFX/VISUALFX.DAT and OU.BIN. Its timestamp (2099) makes it newer than every mod archive.
+- **Fixes broken hook chains in the DAT.** When a function is defined three times, `X_OLD` calls itself instead of `X_OLD_OLD`, and the game crashes with endless recursion (e.g. on a second pickpocket). The same bytecode is in memory in the normal game too, so this is a compiler bug, not a saving bug.
+- **Puts a patched zParserExtender.dll into `System\Autorun`.** It is your own copy of the plugin from `Data\$Templates$`; the tools do not ship the DLL. The patch:
+  - fixes the externals rebinding in `Load_Union` (`zSymbolTable.cpp`, lines 225–229 in master, where the stale DAT address is copied into the fresh symbol);
+  - zeroes two uninitialised fields of the internal `ParserExternals` parser;
+  - pins the DLL at 0x50000000 with ASLR disabled, and moves the addresses of its externals in the cached DAT to that base.
+- **Writes `System\Autorun\FASTLOAD_EV_NN_<file>.D`.** `func event` handlers (GameInit, GameLoop, Ethernal Breeze events) are registered only while scripts are parsed, so they are re-declared here, one file per source file.
+
+## Checks before every launch
+
+If something is wrong, the launcher does not start the game and shows why:
+- the cache is older than the last compile;
+- mod files in `Data` or `System\Autorun` changed;
+- the DLL is not pinned;
+- CompileDat or CompileOU is still on.
+
+Savegames are tagged with the cache build they were made with, and you get a warning before loading one from another build. After start, the launcher checks where Windows actually loaded `zParserExtender.dll`. If the address is wrong, it stops the game before the scripts load.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `install.bat` | Simple install |
+| `build_cache.py` | Build the cache / undo (`--undo`) |
+| `cache_guard.py` | Checks, launcher, savegame tags |
+| `zpe_patch.py` | Patch and pin zParserExtender.dll |
+| `gothic_formats.py` | Read/write VDF and DAT |
+| `zpe_sigs.txt` | zParserExtender externals with argument types |
+
+## zParserExtender bugs found
+
+See [docs/union_report_en.md](docs/union_report_en.md).
+
+## License
+
+MIT, see `LICENSE`. Union and zParserExtender belong to their authors and are not distributed with these tools.
