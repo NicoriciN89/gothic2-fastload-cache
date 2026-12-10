@@ -4,8 +4,9 @@
   python cache_guard.py check  GAME_DIR   print every check (exit code 1 on errors)
   python cache_guard.py stamp  GAME_DIR   remember the current state as good (build_cache.py does it)
   python cache_guard.py launch GAME_DIR   check, start the game, watch the DLL address, tag saves
-  python cache_guard.py setup  GAME_DIR   first install (install.bat): write the launcher and start it
-  python cache_guard.py setup             setup the game copy the tools lie in (or a folder asked for)
+  python cache_guard.py setup [GAME_DIR]  first install (install.bat), in Windows dialogs: asks once, writes
+                                          the launcher and a desktop shortcut, compiles, builds, starts the game
+                                          (no GAME_DIR: the copy the tools lie in, or a folder picked in a dialog)
                                           (a stale cache is rebuilt on request, see rebuild())
 
 Checks:
@@ -379,10 +380,11 @@ def short_reason(r):
     return "\n".join(lines[:12] + ([f"      … и ещё {len(lines) - 12}"] if len(lines) > 12 else []))
 
 
-def rebuild(game, reasons):
+def rebuild(game, reasons, confirmed=False):
     """Compile the scripts once in this folder (CompileDat/CompileOU), then rebuild the cache.
-    True when the cache is ready. On failure the folder is left as a normal (uncached) game."""
-    if not msg("Кэш нужно пересобрать:\n\n• " + "\n\n• ".join(map(short_reason, reasons)) +
+    True when the cache is ready. On failure the folder is left as a normal (uncached) game.
+    confirmed: the player already agreed (first install), do not ask again."""
+    if not confirmed and not msg("Кэш нужно пересобрать:\n\n• " + "\n\n• ".join(map(short_reason, reasons)) +
                "\n\nПересобрать автоматически?\n\nИгра один раз запустится обычным способом и скомпилирует "
                "скрипты: 10–15 минут, на экране будет заставка загрузки. Ничего не нажимайте. Когда "
                "компиляция закончится, лаунчер сам закроет игру, соберёт кэш и запустит её уже быстро.",
@@ -449,7 +451,7 @@ def rebuild(game, reasons):
     return True
 
 
-def launch(game, rebuilt=False):
+def launch(game, rebuilt=False, confirmed=False):
     res = check(game)
     errs = [m for lvl, m in res if lvl == ERR]
     stale = [m for lvl, m in res if lvl == STALE]
@@ -458,7 +460,7 @@ def launch(game, rebuilt=False):
         msg("Кэш нельзя использовать:\n\n• " + "\n\n• ".join(stale + errs) + "\n\nИгра не запущена.")
         return 1
     if stale:
-        return launch(game, rebuilt=True) if rebuild(game, stale) else 1
+        return launch(game, rebuilt=True) if rebuild(game, stale, confirmed) else 1
     if warns and not msg("• " + "\n\n• ".join(warns) + "\n\nВсё равно запустить игру?", ask=True):
         return 1
     man = load_manifest(game)
@@ -506,49 +508,111 @@ def tools_game():
     return None
 
 
-def install():
-    """install.bat without arguments: install the cache into the game copy the tools were unpacked into,
-    or into a folder dropped into the console. Making the copy is up to the player."""
+SHORTCUT = "Gothic II — быстрая загрузка.lnk"
+
+
+def powershell(script, **env):
+    """Run a PowerShell snippet (values passed through FL_* environment variables, so no quoting)."""
+    e = dict(os.environ, **{f"FL_{k}": str(v) for k, v in env.items()})
+    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                        "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" + script],
+                       capture_output=True, env=e, creationflags=0x08000000)
+    return r.stdout.decode("utf-8", "replace").strip() if r.returncode == 0 else None
+
+
+def ask_folder():
+    """Windows folder picker; None when cancelled."""
+    out = powershell("Add-Type -AssemblyName System.Windows.Forms;"
+                     "$d=New-Object System.Windows.Forms.FolderBrowserDialog;"
+                     "$d.Description=$env:FL_TEXT;"
+                     "if($d.ShowDialog() -eq 'OK'){$d.SelectedPath}",
+                     TEXT="Выберите папку КОПИИ игры (в ней лежат System и Data)")
+    return Path(out) if out else None
+
+
+def make_shortcut(game):
+    """Desktop shortcut that starts the launcher without a console, with the game's icon.
+    Returns its path, or None when it could not be made (the .bat in the game folder still works)."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import build_cache
+    pyw = Path(sys.executable).with_name("pythonw.exe")
+    if pyw.exists():
+        target, args = pyw, f'"{Path(__file__).resolve()}" launch "{game}"'
+    else:
+        target, args = game / build_cache.LAUNCHER, ""
+    # WScript.Shell saves only names in the system ANSI code page: save under an ASCII name, rename here
+    out = powershell("$d=[Environment]::GetFolderPath('Desktop');$p=Join-Path $d 'gothic2_fastload_tmp.lnk';"
+                     "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($p);"
+                     "$s.TargetPath=$env:FL_TARGET;$s.Arguments=$env:FL_ARGS;"
+                     "$s.WorkingDirectory=$env:FL_DIR;$s.IconLocation=$env:FL_ICON+',0';"
+                     "$s.Description=$env:FL_DESC;$s.Save();$d",
+                     TARGET=target, ARGS=args, DIR=game, ICON=game / "System" / "Gothic2.exe",
+                     DESC="Gothic II: запуск с кэшем скриптов")
+    if not out or not (Path(out) / "gothic2_fastload_tmp.lnk").exists():
+        return None
+    lnk = Path(out) / SHORTCUT
+    os.replace(Path(out) / "gothic2_fastload_tmp.lnk", lnk)
+    return lnk
+
+
+def to_windows():
+    """Started from install.bat's console: go on in pythonw (only Windows dialogs, the console closes).
+    True when the work was handed over."""
+    pyw = Path(sys.executable).with_name("pythonw.exe")
+    if not sys.stdout or not sys.stdout.isatty() or not pyw.exists() or os.environ.get("FL_CONSOLE"):
+        return False
+    subprocess.Popen([str(pyw), str(Path(__file__).resolve()), *sys.argv[1:]],
+                     creationflags=0x00000008 | 0x00000200)  # DETACHED_PROCESS | NEW_PROCESS_GROUP
+    return True
+
+
+def install(game=None):
+    """install.bat: install the cache into the game copy the tools were unpacked into (or a folder
+    dropped onto install.bat, or one picked in a dialog). Making the copy is up to the player."""
     if game_running():
-        sys.exit("игра запущена (Gothic2.exe) — закройте её и запустите install.bat снова")
-    print("Быстрая загрузка Gothic II: установка кэша.\n"
-          "Кэш ставится только в КОПИЮ игры: скопируйте папку игры целиком, распакуйте этот архив в копию\n"
-          "и запустите install.bat оттуда. Основную игру не трогайте.\n")
-    game = tools_game()
+        msg("Игра запущена (Gothic2.exe) — закройте её и запустите install.bat снова.")
+        return 1
+    game = game or tools_game() or ask_folder()
     if game is None:
-        s = input("Перетащите в это окно папку КОПИИ игры (где лежат System и Data) и нажмите Enter: ")
-        s = s.strip().strip('"').strip()
-        if not s:
-            return 1
-        game = Path(s)
+        return 1
     return setup(game.resolve())
 
 
 def setup(game):
-    """First install, for install.bat: check the folder, write the launcher and start it.
-    The launcher then finds no cache and offers to build it (compile once, then build)."""
+    """First install: check the folder, ask once, write the launcher and the desktop shortcut,
+    then compile and build the cache right away (no second question) and start the game."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import build_cache
-    if sys.version_info < (3, 8):
-        sys.exit("нужен Python 3.8 или новее")
-    if not (game / "System" / "Gothic2.exe").exists() or not (game / "Data").is_dir():
-        sys.exit(f"{game}\nэто не папка Gothic II: Ночь Ворона (нет System\\Gothic2.exe или Data).\n"
-                 "Перетащите на install.bat саму папку копии игры.")
+    if not is_game(game):
+        msg(f"{game}\n\nЭто не папка Gothic II: Ночь Ворона (нет System\\Gothic2.exe или Data).\n\n"
+            "Распакуйте архив в папку КОПИИ игры и запустите install.bat оттуда.")
+        return 1
     if not (game / "System" / "SystemPack.ini").exists():
-        sys.exit("нет System\\SystemPack.ini: не установлен Union, или игру ни разу не запускали. "
-                 "Запустите её один раз обычным способом.")
-    if load_manifest(game) is None:
-        print(f"Папка: {game}")
-        print("Кэш делается только на КОПИИ игры: основную игру и её сохранения сюда не используйте.")
-        if "steamapps" in (x.lower() for x in game.parts):
-            print("ВНИМАНИЕ: папка лежит в библиотеке Steam — похоже, это ОСНОВНАЯ игра, а не копия.")
-        if input("Это копия игры? Продолжить? [y/N] ").strip().lower() not in ("y", "д", "yes", "да"):
+        msg("Нет System\\SystemPack.ini: не установлен Union, или игру ни разу не запускали.\n\n"
+            "Запустите её один раз обычным способом, закройте и запустите install.bat снова.")
+        return 1
+    fresh = load_manifest(game) is None
+    if fresh:
+        warn = ("ВНИМАНИЕ: папка лежит в библиотеке Steam — похоже, это ОСНОВНАЯ игра, а не копия!\n\n"
+                if "steamapps" in (x.lower() for x in game.parts) else "")
+        if not msg(f"{warn}Установить быструю загрузку в эту папку?\n\n{game}\n\n"
+                   "Это должна быть КОПИЯ игры. Основную игру и её сохранения сюда не используйте.\n\n"
+                   "Игра один раз запустится обычным способом и скомпилирует скрипты: 10–15 минут, "
+                   "на экране заставка загрузки. Ничего не нажимайте (если Union покажет окно "
+                   "«Please restart the game» — просто OK). Потом игра сама закроется и запустится "
+                   "уже быстро.\n\n"
+                   f"На рабочем столе появится ярлык «{SHORTCUT[:-4]}» — дальше запускайте игру им.",
+                   ask=True):
             return 1
-    bat = build_cache.write_launcher(game)
-    print(f"Создан {bat.name}. Дальше всё идёт в окнах лаунчера: он предложит собрать кэш.")
-    print(f"Потом запускайте игру через {bat.name} в папке копии.")
-    os.startfile(str(bat))
-    return 0
+    lock = single_instance(game)
+    if lock is None:
+        msg("Лаунчер уже работает: идёт игра или пересборка кэша. Дождитесь, пока он закончит.")
+        return 1
+    build_cache.write_launcher(game)
+    if make_shortcut(game) is None:
+        msg(f"Ярлык на рабочем столе создать не удалось. Запускайте игру через {build_cache.LAUNCHER} "
+            "в папке копии.")
+    return launch(game, confirmed=fresh)
 
 
 def single_instance(game):
@@ -568,13 +632,19 @@ def single_instance(game):
 def main():
     if sys.stdout:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    if sys.argv[1:] == ["setup"]:
-        sys.exit(install())
-    if len(sys.argv) < 3 or sys.argv[1] not in ("check", "stamp", "launch", "setup"):
+    if sys.argv[1:2] == ["setup"] and len(sys.argv) <= 3:
+        if to_windows():
+            sys.exit(0)
+        try:
+            sys.exit(install(Path(sys.argv[2].strip('"')) if len(sys.argv) == 3 else None))
+        except SystemExit:
+            raise
+        except BaseException:
+            msg("Установка остановилась из-за ошибки:\n\n" + traceback.format_exc()[-1500:])
+            sys.exit(1)
+    if len(sys.argv) < 3 or sys.argv[1] not in ("check", "stamp", "launch"):
         sys.exit(__doc__)
     game = Path(sys.argv[2]).resolve()
-    if sys.argv[1] == "setup":
-        sys.exit(setup(game))
     if sys.argv[1] == "stamp":
         stamp(game)
     elif sys.argv[1] == "launch":

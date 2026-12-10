@@ -17,15 +17,15 @@ These tools compile the scripts **once** (`CompileDat` / `CompileOU`) and then l
 ## Install
 
 1. **Copy the whole game folder**, e.g. to `D:\Gothic II fast`. Do not touch the original game: the cache goes into the copy only.
-2. **Unpack the release archive** and **drag the copy folder onto `install.bat`**. When asked "is this a copy?", answer **y**.
-3. The launcher says the cache needs to be built. Click **Yes** and **leave the PC alone for 15–20 minutes**. During that time:
+2. **Unpack the release archive into the copy folder** (where `System` and `Data` are) and **double-click `install.bat`**. (Or drag the copy folder onto `install.bat`, or pick it in the window it opens.)
+3. One window asks "install fast loading into this folder?". Click **Yes** and **leave the PC alone for 15–20 minutes**. During that time:
    - the copy compiles the scripts once;
    - the game closes by itself;
    - the cache is built;
    - the game starts again, this time fast.
-4. From then on, start the game with **`Start_Gothic_fastload.bat`** in the copy folder.
+4. From then on, start the game with the **desktop shortcut "Gothic II — быстрая загрузка"** (or `Start_Gothic_fastload.bat` in the copy folder).
 
-If anything fails, the copy stays a normal game, and `Start_Gothic_fastload.bat` offers to try again on the next launch.
+If anything fails, the copy stays a normal game, and the shortcut offers to try again on the next launch.
 
 To undo everything: `python build_cache.py "D:\Gothic II fast" --undo`.
 

@@ -17,10 +17,11 @@ start "" https://www.python.org/downloads/
 pause
 exit /b 1
 :run
+rem The setup goes on in Windows dialogs (pythonw); this window closes by itself.
 if "%GAME%"=="" goto auto
 %PY% "%~dp0cache_guard.py" setup "%GAME%"
-pause
+if errorlevel 1 pause
 exit /b
 :auto
 %PY% "%~dp0cache_guard.py" setup
-pause
+if errorlevel 1 pause
