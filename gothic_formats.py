@@ -1,6 +1,7 @@
 """Minimal readers/writers for Gothic VDF archives (PSVDSC_V2.00) and compiled Daedalus DATs."""
 import bisect
 import struct
+import zlib
 from datetime import datetime
 
 ENC = "cp1251"
@@ -11,6 +12,7 @@ HEADER_SIZE = 296
 ENTRY_SIZE = 80
 FLAG_DIR = 0x80000000
 FLAG_LAST = 0x40000000
+VER_ZIPPED = 0xA0   # last header field: 0x50 = plain archive, 0xA0 = packed by Union (zlib blocks)
 
 
 def dos_time(t):
@@ -20,12 +22,25 @@ def dos_time(t):
 class Vdf:
     def __init__(self, path):
         self.f = open(path, "rb")
+        try:
+            self._open(path)
+        except Exception:
+            self.f.close()  # an open handle would keep the archive from being moved
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def _open(self, path):
         h = self.f.read(HEADER_SIZE)
         if len(h) != HEADER_SIZE or not h[256:272].startswith(b"PSVDSC_V2.00"):
-            self.f.close()
             raise ValueError(f"{path}: not a PSVDSC_V2.00 archive")
         self.comment = h[:256].decode(ENC, "replace").split("\x1a")[0].rstrip("\0 \r\n")
-        self.count, _nfiles, self.timestamp, _size, catalog, _ver = struct.unpack_from("<6I", h, 272)
+        self.count, _nfiles, self.timestamp, _size, catalog, ver = struct.unpack_from("<6I", h, 272)
+        self.zipped = ver == VER_ZIPPED
         self.f.seek(catalog)
         raw = self.f.read(self.count * ENTRY_SIZE)
         self.entries = [struct.unpack_from("<64sIIII", raw, i * ENTRY_SIZE) for i in range(self.count)]
@@ -52,14 +67,31 @@ class Vdf:
     def read(self, name):
         off, size = self.files[name]
         self.f.seek(off)
+        if self.zipped and size and not name.upper().endswith((".WAV", ".OGG")):  # sounds are stored plain
+            return self._unzip(name, size)
         return self.f.read(size)
+
+    def _unzip(self, name, size):
+        """Union's packed file: {size, block size, blocks}, then per block {size, packed size, size, zlib data}."""
+        total, _block, blocks = struct.unpack("<3I", self.f.read(12))
+        if total != size:
+            raise ValueError(f"{name}: unknown packed format")
+        out = []
+        for _ in range(blocks):
+            _plain, packed, _plain2 = struct.unpack("<3I", self.f.read(12))
+            out.append(zlib.decompress(self.f.read(packed)))
+        data = b"".join(out)
+        if len(data) != size:
+            raise ValueError(f"{name}: damaged packed file")
+        return data
 
     def close(self):
         self.f.close()
 
 
 def pack_tree(files, out, comment="", timestamp=None):
-    """files: dict 'A/B/C.EXT' -> bytes. Writes an uncompressed PSVDSC_V2.00 archive."""
+    """files: dict 'A/B/C.EXT' -> bytes, or (Vdf, name) to copy a file from an open archive without
+    keeping it all in memory. Writes an uncompressed PSVDSC_V2.00 archive."""
     tree = {}
     for path, data in files.items():
         node = tree
@@ -82,7 +114,8 @@ def pack_tree(files, out, comment="", timestamp=None):
                 e[1] = emit(node[k])
             else:
                 e[3], e[4] = last, 0x20
-                e[2] = len(node[k])
+                src = node[k]
+                e[2] = src[0].files[src[1]][1] if isinstance(src, tuple) else len(src)
                 e.append(node[k])
         return start
 
@@ -99,11 +132,11 @@ def pack_tree(files, out, comment="", timestamp=None):
     head = comment.encode(ENC)[:256].ljust(256, b"\x1a") + b"PSVDSC_V2.00\n\r\n\r"
     head += struct.pack("<6I", len(entries), len(blobs),
                         timestamp if timestamp is not None else dos_time(datetime.now()),
-                        sum(len(b) for b in blobs), HEADER_SIZE, ENTRY_SIZE)
+                        sum(e[2] for e in entries), HEADER_SIZE, ENTRY_SIZE)
     with open(out, "wb") as f:
         f.write(head + cat)
         for b in blobs:
-            f.write(b)
+            f.write(b[0].read(b[1]) if isinstance(b, tuple) else b)
 
 
 # ---------------- DAT ----------------

@@ -127,6 +127,8 @@ def check(game, with_saves=True):
         add(STALE, "прошлая сборка кэша прервалась — выполните build_cache.py --undo и соберите кэш снова")
         return res
     source = Path(man["source"])
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import build_cache
 
     # 1. latest compile
     dat = source / EDITED
@@ -163,6 +165,8 @@ def check(game, with_saves=True):
     added = sorted(set(now) - set(fp))
     gone = sorted(set(fp) - set(now))
     changed = sorted(k for k in set(now) & set(fp) if now[k] != fp[k])
+    # a script-only mod lives in _fastload_disabled: deleting it there is how the player removes it
+    gone += [k for k, action in build_cache.undo_plan(game, man).items() if action in ("gone", "remove") and k not in gone]
     if added or gone or changed:
         lines = [f"+ {k}" for k in added] + [f"- {k}" for k in gone] + [f"~ {k}" for k in changed]
         add(STALE, "файлы модов изменились после сборки кэша (новый мод? обновление?):\n      "
@@ -373,6 +377,26 @@ def wait_compile(game, proc, started):
     return False
 
 
+def compile_scripts(game):
+    """Start the game once with CompileDat/CompileOU on and close it when the files are written."""
+    if not set_compile_flags(game, True):
+        raise SystemExit("не удалось включить CompileDat/CompileOU")
+    print("  компиляция...")
+    started = time.time()
+    proc = subprocess.Popen([str(game / "System" / "Gothic2.exe")], cwd=str(game / "System"))
+    try:
+        ok = wait_compile(game, proc, started)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        set_compile_flags(game, False)
+    print(f"  компиляция {'готова' if ok else 'НЕ завершилась'} за {int(time.time() - started)} с")
+    if not ok:
+        raise SystemExit("компиляция не завершилась: игра закрылась раньше, или прошло больше "
+                         f"{COMPILE_TIMEOUT // 60} минут")
+
+
 def short_reason(r):
     """Drop the manual instructions from a check message and cap long file lists."""
     r = re.split(r"\s+—\s+выполните|\n\s+(?:выполните|скомпилируйте)", r)[0]
@@ -380,11 +404,27 @@ def short_reason(r):
     return "\n".join(lines[:12] + ([f"      … и ещё {len(lines) - 12}"] if len(lines) > 12 else []))
 
 
+def remember_compile(game, man):
+    """Keep the compile a good cache was built from, if it is not kept yet: adding a texture mod, or
+    trying a script mod and removing it again, then needs no new compile. Never stops the launch."""
+    try:
+        import build_cache
+        if Path(man["source"]) == game and not build_cache.compiled_ids(game):
+            build_cache.keep_compiled(game, build_cache.scripts_id(game, man))
+    except Exception:  # noqa: BLE001 (disk full, unreadable file...: only a later rebuild gets slower)
+        pass
+
+
 def rebuild(game, reasons, confirmed=False):
-    """Compile the scripts once in this folder (CompileDat/CompileOU), then rebuild the cache.
+    """Rebuild the cache; the scripts are compiled again in this folder (CompileDat/CompileOU) only if
+    no kept compile fits them (build_cache.scripts_id), and only then the player is asked first.
     True when the cache is ready. On failure the folder is left as a normal (uncached) game.
     confirmed: the player already agreed (first install), do not ask again."""
-    if not confirmed and not msg("Кэш нужно пересобрать:\n\n• " + "\n\n• ".join(map(short_reason, reasons)) +
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import build_cache
+    sid = build_cache.scripts_id(game, load_manifest(game))
+    ready = build_cache.has_compiled(game, sid)
+    if not ready and not confirmed and not msg("Кэш нужно пересобрать:\n\n• " + "\n\n• ".join(map(short_reason, reasons)) +
                "\n\nПересобрать автоматически?\n\nИгра один раз запустится обычным способом и скомпилирует "
                "скрипты: 10–15 минут, на экране будет заставка загрузки. Ничего не нажимайте. Когда "
                "компиляция закончится, лаунчер сам закроет игру, соберёт кэш и запустит её уже быстро.",
@@ -397,8 +437,6 @@ def rebuild(game, reasons, confirmed=False):
         msg(r"Нет System\SystemPack.ini — это не игра с Union, или её ни разу не запускали. "
             "Запустите её один раз обычным способом.")
         return False
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import build_cache
     log = game / "_fastload_rebuild.log"
     bat = game / build_cache.LAUNCHER
     bat_bytes = bat.read_bytes() if bat.exists() else None
@@ -412,22 +450,17 @@ def rebuild(game, reasons, confirmed=False):
                 build_cache.undo(game)
             if bat_bytes is not None:
                 bat.write_bytes(bat_bytes)  # keep the launcher, so a failed rebuild can be retried
-            if not set_compile_flags(game, True):
-                raise SystemExit("не удалось включить CompileDat/CompileOU")
-            print("  компиляция...")
-            started = time.time()
-            proc = subprocess.Popen([str(game / "System" / "Gothic2.exe")], cwd=str(game / "System"))
-            try:
-                ok = wait_compile(game, proc, started)
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                proc.wait()
-                set_compile_flags(game, False)
-            print(f"  компиляция {'готова' if ok else 'НЕ завершилась'} за {int(time.time() - started)} с")
-            if not ok:
-                raise SystemExit("компиляция не завершилась: игра закрылась раньше, или прошло больше "
-                                 f"{COMPILE_TIMEOUT // 60} минут")
+            if ready:
+                print(f"  скрипты не менялись или такой набор уже компилировался ({sid}): без компиляции")
+                build_cache.use_compiled(game, sid)
+            else:
+                compile_scripts(game)
+                if build_cache.scripts_id(game) != sid:
+                    raise SystemExit("файлы модов изменились во время компиляции — запустите лаунчер ещё раз")
+                try:
+                    build_cache.keep_compiled(game, sid)
+                except OSError as e:
+                    print("  компиляция не сохранена на будущее:", e)
             build_cache.build(game, game)
         except SystemExit as e:
             fail = str(e.code if e.code is not None else e)
@@ -464,6 +497,7 @@ def launch(game, rebuilt=False, confirmed=False):
     if warns and not msg("• " + "\n\n• ".join(warns) + "\n\nВсё равно запустить игру?", ask=True):
         return 1
     man = load_manifest(game)
+    remember_compile(game, man)
     want = man["zpe_base"]
     started = time.time()
     proc = subprocess.Popen([str(game / "System" / "Gothic2.exe")], cwd=str(game / "System"))

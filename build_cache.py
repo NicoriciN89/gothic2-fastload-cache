@@ -17,12 +17,19 @@ What the build does:
      per original source file; FASTLOAD_EVENTS.D holds the external rebind helper.
   5. Start_Gothic_fastload.bat in GAME_DIR: starts the game through cache_guard.py.
 Everything moved away is kept in GAME_DIR\\_fastload_disabled with manifest.json.
+
+Mods updated or deleted by the player after the build stay updated or deleted on --undo; the
+version the cache was built from goes to GAME_DIR\\_fastload_replaced (see undo_plan()).
+Compiled scripts are kept in GAME_DIR\\_fastload_compiled, one folder per set of scripts
+(scripts_id()), so the launcher compiles again only when the scripts really changed.
 """
-import json
+import hashlib
 import os
 import re
+import shutil
 import struct
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -44,6 +51,11 @@ EDITED = {
     "_WORK/DATA/SCRIPTS/_COMPILED/VISUALFX.DAT": "_work/Data/Scripts/_compiled/VISUALFX.EDITED.DAT",
     "_WORK/DATA/SCRIPTS/CONTENT/CUTSCENE/OU.BIN": "_work/Data/Scripts/Content/Cutscene/OU.EDITED.BIN",
 }
+REPLACED = "_fastload_replaced"     # old versions of mods the player updated or deleted
+COMPILED = "_fastload_compiled"     # compiled scripts by scripts_id()
+KEEP_COMPILED = 3                   # about 60 MB each
+# archive folders that cannot change the compiled scripts; everything else counts as a script change
+NOT_SCRIPTS = tuple(f"_WORK/DATA/{d}/" for d in ("ANIMS", "MESHES", "MUSIC", "SOUND", "TEXTURES", "VIDEO", "WORLDS"))
 META_RE = re.compile(r"META\s*\{[^}]*?Parser\s*=\s*(\w+)", re.I | re.S)
 
 
@@ -54,11 +66,16 @@ def parser_of(name, data):
     return m.group(1).upper() if m else "GAME"
 
 
-def is_strip(name, data):
+def is_strip(vdf, name):
     up = name.upper()
     if not up.startswith("SYSTEM/AUTORUN/") or not up.endswith((".D", ".SRC")):
-        return False
-    return parser_of(name, data) not in KEEP_PARSERS
+        return False  # decided by the name: only scripts are read from the (many GB of) archives
+    return parser_of(name, vdf.read(name)) not in KEEP_PARSERS
+
+
+def strip_comments(text):
+    return re.sub(r'"[^"\n]*"|//[^\n]*|/\*.*?\*/', lambda m: m[0] if m[0][0] == '"' else "" if m[0][1] == "/" else " ",
+                  text, flags=re.S)
 
 
 def func_block(text, header_re):
@@ -67,13 +84,13 @@ def func_block(text, header_re):
         return None
     i = text.index("{", m.end() - 1 if text[m.end() - 1] == "{" else m.end())
     depth = 0
-    for j in range(i, len(text)):
-        if text[j] == "{":
+    for t in re.finditer(r'"[^"\n]*"|[{}]', text[i:]):  # braces inside strings do not count
+        if t[0] == "{":
             depth += 1
-        elif text[j] == "}":
+        elif t[0] == "}":
             depth -= 1
             if depth == 0:
-                k = text.find(";", j)
+                k = text.find(";", i + t.start())
                 return text[m.start():k + 1]
     raise ValueError("unbalanced braces for " + header_re)
 
@@ -81,7 +98,7 @@ def func_block(text, header_re):
 def collect_events(sources):
     out = []
     for label, text in sources:
-        clean = re.sub(r"//[^\n]*", "", text)
+        clean = strip_comments(text)
         for m in re.finditer(r"func\s+(?:void\s+)?event\s+(\w+)\s*\(", clean, re.I):
             block = func_block(clean[m.start():], r"func\s+(?:void\s+)?event\s+\w+\s*\(\s*\)\s*\{?")
             out.append((label, m.group(1), block))
@@ -123,6 +140,145 @@ def fix_hook_chains(dat, raw):
     return bytes(raw), fixed
 
 
+# ---------- what the game folder looks like without the cache ----------
+
+def undo_plan(game, man):
+    """What undo does with every mod file the build moved away: {rel: action}.
+      restore  put the original back (over our repacked archive, if there is one)
+      update   the player installed another version since the build: keep it
+      remove   the player deleted the mod since the build: keep it deleted
+      gone     nothing to put back (deleted from _fastload_disabled, or undo was interrupted here)"""
+    dis = game / cache_guard.DIS
+    fp, created = man.get("fingerprint", {}), set(man["created"])
+    plan = {}
+    for rel in man["moved"]:
+        old, cur = dis / rel, game / rel
+        # our repacked archive, judged by size only: copying the game folder may change the dates
+        ours = rel in created and cur.exists() and (rel not in fp or cur.stat().st_size == fp[rel][0])
+        if not old.exists():
+            plan[rel] = "remove" if ours and rel in fp else "gone"
+        elif ours:
+            plan[rel] = "restore"
+        elif cur.exists():
+            plan[rel] = "update"
+        else:
+            plan[rel] = "remove" if rel in created and rel in fp else "restore"
+    return plan
+
+
+def mod_files(game, man=None):
+    """{rel: path} of the files that decide what gets compiled, as they will be after undo."""
+    files = {str(p.relative_to(game)): p for p in cache_guard.watched_files(game)}
+    if man is not None:
+        plan = undo_plan(game, man)
+        for rel in man["created"]:
+            if rel not in plan:
+                files.pop(rel, None)
+        for rel, action in plan.items():
+            if action == "restore":
+                files[rel] = game / cache_guard.DIS / rel
+            elif action == "remove":
+                files.pop(rel, None)
+    scripts = game / "_work" / "Data" / "Scripts"
+    if scripts.is_dir():
+        files.update((str(p.relative_to(game)), p) for p in scripts.rglob("*")
+                     if p.is_file() and ".EDITED." not in p.name.upper())
+    return {rel: p for rel, p in files.items()
+            if p.suffix.lower() in (".vdf", ".mod", ".d", ".src", ".dll", ".dat", ".bin")}
+
+
+def archive_digest(path):
+    """Digest of what an archive can change in the compiled scripts, None if nothing."""
+    h = hashlib.sha1()
+    try:
+        with Vdf(path) as v:
+            names = sorted(v.files)
+            if not names or any(n.startswith("\x1a") for n in names):
+                raise ValueError("non-standard archive")
+            names = [n for n in names if not n.upper().startswith(NOT_SCRIPTS)]
+            if not names:
+                return None
+            h.update(struct.pack("<I", v.timestamp))  # decides which archive wins
+            for n in names:
+                data = v.read(n)
+                h.update(f"{n.upper()}\0{len(data)}\0".encode(ENC, "replace") + data)
+    except Exception:  # not readable: the whole file counts
+        st = path.stat()
+        h = hashlib.sha1(path.read_bytes() if st.st_size < 1 << 23 else repr((st.st_size, int(st.st_mtime))).encode())
+    return h.digest()
+
+
+def scripts_id(game, man=None):
+    """Id of the set of scripts and plugins the game would compile (after undo, if man is given)."""
+    h = hashlib.sha1(b"fastload-scripts-1")
+    for rel, p in sorted(mod_files(game, man).items(), key=lambda x: x[0].upper()):
+        d = archive_digest(p) if p.suffix.lower() in (".vdf", ".mod") else hashlib.sha1(p.read_bytes()).digest()
+        if d is not None:
+            h.update(rel.upper().encode("utf-8") + b"\0" + d)
+    return h.hexdigest()[:16]
+
+
+# ---------- compiled scripts kept for later ----------
+
+def same_compile(game, folder):
+    """Are the *.EDITED.* files in the game the ones kept in folder?"""
+    for p in EDITED.values():
+        a, b = game / p, folder / Path(p).name
+        if not a.exists() or not b.exists() or cache_guard.file_stamp(a) != cache_guard.file_stamp(b):
+            return False
+    return True
+
+
+def compiled_ids(game):
+    """scripts_id() of every kept compile equal to the *.EDITED.* files in the game (empty: not known)."""
+    root = game / COMPILED
+    return {d.name for d in root.iterdir() if d.name != "tmp" and same_compile(game, d)} if root.is_dir() else set()
+
+
+def has_compiled(game, sid):
+    return all((game / COMPILED / sid / Path(p).name).is_file() for p in EDITED.values())
+
+
+def keep_compiled(game, sid):
+    """Keep the *.EDITED.* files in the game as the compile of sid; drop the oldest ones."""
+    root = game / COMPILED
+    tmp = root / "tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
+    shutil.rmtree(root / sid, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    for p in EDITED.values():
+        shutil.copy2(game / p, tmp / Path(p).name)
+    os.replace(tmp, root / sid)  # complete or not there at all
+    os.utime(root / sid)
+    for d in sorted(root.iterdir(), key=lambda d: d.stat().st_mtime, reverse=True)[KEEP_COMPILED:]:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def use_compiled(game, sid):
+    """Put the kept compile of sid back as the *.EDITED.* files of the game."""
+    folder = game / COMPILED / sid
+    if not same_compile(game, folder):
+        for p in EDITED.values():
+            (game / p).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(folder / Path(p).name, game / p)
+    os.utime(folder)
+
+
+def original_zpe(game):
+    """The player's own zParserExtender.dll: unpacked by Union into $Templates$ on a normal start,
+    or straight from Union.vdf (Union removes the unpacked one while ours is in Autorun)."""
+    p = game / "Data" / "$Templates$" / "zParserExtender.dll"
+    if p.exists():
+        return p.read_bytes()
+    try:
+        with Vdf(game / "Data" / "Union.vdf") as v:
+            return v.read("SYSTEM/AUTORUN/ZPARSEREXTENDER.DLL")
+    except (OSError, KeyError, ValueError):
+        sys.exit(f"нет {p}\nзапустите игру один раз обычным способом: Union распакует туда плагин")
+
+
+# ---------- build ----------
+
 def build(game, source):
     if cache_guard.game_running():
         sys.exit("игра запущена (Gothic2.exe) — закройте её: Union держит архивы модов открытыми")
@@ -140,15 +296,17 @@ def build(game, source):
     for p in edited.values():
         if not p.exists():
             sys.exit(f"нет {p}\nсначала скомпилируйте скрипты с CompileDat/CompileOU = true (см. README)")
+    if source == game:
+        known = compiled_ids(game)
+        if known and scripts_id(game) not in known:
+            sys.exit("скрипты модов менялись после компиляции — скомпилируйте заново (или запустите лаунчер, "
+                     "он сделает это сам)")
 
     # zParserExtender: the player's own copy, patched and pinned
     zpe_dst = auto_dir / "zParserExtender.dll"
     if zpe_dst.exists():
         sys.exit(r"System\Autorun\zParserExtender.dll уже есть — уберите его")
-    orig = game / "Data" / "$Templates$" / "zParserExtender.dll"
-    if not orig.exists():
-        sys.exit(f"нет {orig}\nзапустите игру один раз обычным способом: Union распакует туда плагин")
-    zdata = orig.read_bytes()
+    zdata = original_zpe(game)
     ver = zpe_patch.version_of(zdata)
     if ver is None:
         sys.exit("эта версия zParserExtender не поддерживается (нужна 1.2.0.1)")
@@ -163,7 +321,13 @@ def build(game, source):
     # The manifest is written after every step, marked incomplete until the end: if the build
     # stops half way (a file locked by a running game...), --undo still puts everything back.
     manifest = {"moved": [], "created": [], "source": str(source), "incomplete": True}
-    event_sources = []
+    event_sources = {}  # path inside the archive -> (archive time, label, text)
+
+    def add_source(key, label, data, ts=0):
+        """The same script in two archives: the game uses the newer archive only."""
+        old = event_sources.get(key.upper())
+        if old is None or ts > old[0]:
+            event_sources[key.upper()] = (ts, label, data.decode(ENC, "replace"))
 
     def save():
         dis.mkdir(exist_ok=True)
@@ -178,9 +342,9 @@ def build(game, source):
         rel = src.relative_to(game)
         dst = dis / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(src, dst)  # same volume: a rename, nothing is copied and left behind on failure
-        manifest["moved"].append(str(rel))
+        manifest["moved"].append(str(rel))  # recorded first: undo copes with a file that was not moved yet
         save()
+        os.replace(src, dst)  # same volume: a rename, nothing is copied and left behind on failure
         print("  убран    ", rel)
         return dst
 
@@ -200,22 +364,21 @@ def build(game, source):
             raw = p.read_bytes()
             v.close()
             if b"func" in raw.lower() and b"AUTORUN" in raw.upper():
-                event_sources.append((p.stem, raw.decode(ENC, "replace")))
+                add_source(str(p), p.stem, raw)
                 move(p)  # non-standard script archive
             continue
-        strip = {n: v.read(n) for n in v.files if is_strip(n, v.read(n))}
-        if not strip:
-            v.close()
-            continue
-        for n, d in strip.items():
-            event_sources.append((Path(n).stem, d.decode(ENC, "replace")))
-        keep = {n: v.read(n) for n in v.files if n not in strip}
-        ts, comment = v.timestamp, v.comment
+        strip = [n for n in v.files if is_strip(v, n)]
+        for n in strip:
+            add_source(n, Path(n).stem, v.read(n), v.timestamp)
         v.close()
-        move(p)
+        if not strip:
+            continue
+        moved = move(p)
+        keep = [n for n in v.files if n not in strip]
         if keep:
             created(p)
-            pack_tree(keep, p, comment, ts)
+            with Vdf(moved) as v:
+                pack_tree({n: (v, n) for n in keep}, p, v.comment, v.timestamp)
             print(f"  пересобран {p.name}: -{len(strip)} скриптов, осталось {len(keep)} файлов")
 
     # 1b. loose System\Autorun scripts
@@ -228,9 +391,9 @@ def build(game, source):
                 for line in d.decode(ENC, "replace").splitlines():
                     line = line.split("//")[0].strip()
                     if line.lower().endswith(".d") and (auto_dir / line).exists():
-                        event_sources.append((Path(line).stem, (auto_dir / line).read_bytes().decode(ENC, "replace")))
+                        add_source(f"loose/{line}", Path(line).stem, (auto_dir / line).read_bytes())
             else:
-                event_sources.append((p.stem, d.decode(ENC, "replace")))
+                add_source(f"loose/{p.name}", p.stem, d)
             move(p)
 
     # 2. cache VDF (newest archive date so it wins over every mod archive)
@@ -260,7 +423,7 @@ def build(game, source):
     # symbol) to the new body -> all unresolved "CALL 0" in the DAT would call that handler.
     events = []
     k = 0
-    for label, text in event_sources:
+    for _, label, text in event_sources.values():
         found = collect_events([(label, text)])
         if not found:
             continue
@@ -309,14 +472,34 @@ def undo(game):
     man = cache_guard.load_manifest(game)
     if man is None:
         sys.exit("кэш не собран, откатывать нечего")
+    backup = game / REPLACED / time.strftime("%Y-%m-%d_%H%M%S")
+
+    def set_aside(src, rel):
+        (backup / rel).parent.mkdir(parents=True, exist_ok=True)
+        os.replace(src, backup / rel)
+
+    # One mod at a time, each recorded in the manifest: an interrupted undo goes on where it stopped.
+    plan = undo_plan(game, man)
+    for rel, action in plan.items():
+        old, cur = dis / rel, game / rel
+        if action == "restore":
+            cur.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(old, cur)
+            print("  возвращён", rel)
+        elif action == "update":
+            set_aside(old, rel)
+            print(f"  оставлена ваша новая версия {rel} (прежняя — в {backup.relative_to(game)})")
+        elif action == "remove":
+            set_aside(old if old.exists() else cur, rel)
+            print(f"  вы удалили {rel}: не возвращён (прежний файл — в {backup.relative_to(game)})")
+        man["moved"].remove(rel)
+        man["created"] = [c for c in man["created"] if c != rel]
+        cache_guard.write_manifest(game, man)
     for rel in man["created"]:
         p = game / rel
         if p.exists():
             p.unlink()
             print("  удалён   ", rel)
-    for rel in man["moved"]:
-        os.replace(dis / rel, game / rel)
-        print("  возвращён", rel)
     (dis / "manifest.json").unlink()
     for d in sorted((p for p in dis.rglob("*") if p.is_dir()), key=lambda p: len(p.parts), reverse=True):
         if not any(d.iterdir()):
