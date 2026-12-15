@@ -24,6 +24,7 @@ Compiled scripts are kept in GAME_DIR\\_fastload_compiled, one folder per set of
 (scripts_id()), so the launcher compiles again only when the scripts really changed.
 """
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -36,6 +37,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import cache_guard  # noqa: E402
+import cache_safety  # noqa: E402
 import zpe_patch  # noqa: E402
 from gothic_formats import ENC, OP_CALL, T_FUNC, F_EXTERNAL, Dat, Vdf, dos_time, pack_tree  # noqa: E402
 
@@ -53,6 +55,7 @@ EDITED = {
 }
 REPLACED = "_fastload_replaced"     # old versions of mods the player updated or deleted
 COMPILED = "_fastload_compiled"     # compiled scripts by scripts_id()
+SUMS = "checksums.json"             # in each folder of COMPILED
 KEEP_COMPILED = 3                   # about 60 MB each
 # archive folders that cannot change the compiled scripts; everything else counts as a script change
 NOT_SCRIPTS = tuple(f"_WORK/DATA/{d}/" for d in ("ANIMS", "MESHES", "MUSIC", "SOUND", "TEXTURES", "VIDEO", "WORLDS"))
@@ -236,7 +239,18 @@ def compiled_ids(game):
 
 
 def has_compiled(game, sid):
-    return all((game / COMPILED / sid / Path(p).name).is_file() for p in EDITED.values())
+    """Is there a kept compile of sid, and is it undamaged?"""
+    folder = game / COMPILED / sid
+    files = [folder / Path(p).name for p in EDITED.values()]
+    if not all(p.is_file() for p in files):
+        return False
+    try:
+        sums = json.loads((folder / SUMS).read_text(encoding="utf-8"))
+        return all(sums.get(p.name) == cache_safety.checksum(p) for p in files)
+    except FileNotFoundError:  # kept by v1.5.0
+        return cache_safety.check_compiled(files) is None
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def keep_compiled(game, sid):
@@ -246,8 +260,13 @@ def keep_compiled(game, sid):
     shutil.rmtree(tmp, ignore_errors=True)
     shutil.rmtree(root / sid, ignore_errors=True)
     tmp.mkdir(parents=True)
+    sums = {}
     for p in EDITED.values():
+        sums[Path(p).name] = cache_safety.checksum(game / p)
         shutil.copy2(game / p, tmp / Path(p).name)
+        if cache_safety.checksum(tmp / Path(p).name) != sums[Path(p).name]:
+            raise OSError(f"{Path(p).name}: copy differs")
+    cache_safety.write_atomic(tmp / SUMS, json.dumps(sums, indent=1).encode())
     os.replace(tmp, root / sid)  # complete or not there at all
     os.utime(root / sid)
     for d in sorted(root.iterdir(), key=lambda d: d.stat().st_mtime, reverse=True)[KEEP_COMPILED:]:
@@ -257,10 +276,9 @@ def keep_compiled(game, sid):
 def use_compiled(game, sid):
     """Put the kept compile of sid back as the *.EDITED.* files of the game."""
     folder = game / COMPILED / sid
-    if not same_compile(game, folder):
-        for p in EDITED.values():
-            (game / p).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(folder / Path(p).name, game / p)
+    for p in EDITED.values():  # always: the files in the game may be damaged without a new date
+        (game / p).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(folder / Path(p).name, game / p)
     os.utime(folder)
 
 
@@ -296,6 +314,9 @@ def build(game, source):
     for p in edited.values():
         if not p.exists():
             sys.exit(f"нет {p}\nсначала скомпилируйте скрипты с CompileDat/CompileOU = true (см. README)")
+    bad = cache_safety.check_compiled(edited.values())  # before any mod is moved
+    if bad:
+        sys.exit(f"скомпилированный файл повреждён ({bad}) — скомпилируйте скрипты заново")
     if source == game:
         known = compiled_ids(game)
         if known and scripts_id(game) not in known:
@@ -472,6 +493,8 @@ def undo(game):
     man = cache_guard.load_manifest(game)
     if man is None:
         sys.exit("кэш не собран, откатывать нечего")
+    cache_guard.write_manifest(game, man)  # first: man may come from the copy of a damaged manifest
+    (dis / cache_guard.MANIFEST_COPY).unlink(missing_ok=True)  # out of date from here on
     backup = game / REPLACED / time.strftime("%Y-%m-%d_%H%M%S")
 
     def set_aside(src, rel):

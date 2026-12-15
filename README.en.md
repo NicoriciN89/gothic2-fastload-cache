@@ -52,13 +52,16 @@ When you update or delete a mod, the version the cache was built from goes to `_
 
 ## Checks before every launch
 
-If something is wrong, the launcher does not start the game and shows why:
+The launcher does not start the game with a bad cache. A stale or damaged cache is rebuilt, a damaged one usually within seconds from a kept compile. It checks whether:
 - the cache is older than the last compile;
 - mod files in `Data` or `System\Autorun` changed;
-- the DLL is not pinned;
+- the DLL is not pinned or is missing;
+- the cache, the DLL or the event scripts are damaged (checksums, so damage that keeps size and date is found too);
 - CompileDat or CompileOU is still on.
 
-Savegames are tagged with the cache build they were made with, and you get a warning before loading one from another build. After start, the launcher checks where Windows actually loaded `zParserExtender.dll`. If the address is wrong, it stops the game before the scripts load.
+Savegames are tagged with the cache build they were made with, and you get a warning before loading one from another build. After start, the launcher checks where Windows actually loaded `zParserExtender.dll`. If the address is wrong, it stops the game before the scripts load. Once the scripts are loaded, it compares them in the game's memory with the cache (read only): symbol order and bytecode. The result is written to `_fastload_launch.log`; a message appears only if symbols are really shifted.
+
+Compiled files are checked for completeness before the build touches any mod, kept compiles have checksums, and `manifest.json` is written atomically with a spare copy.
 
 ## Files
 
@@ -68,6 +71,7 @@ Savegames are tagged with the cache build they were made with, and you get a war
 | `build_cache.py` | Build the cache / undo (`--undo`) |
 | `cache_guard.py` | Checks, launcher, savegame tags |
 | `zpe_patch.py` | Patch and pin zParserExtender.dll |
+| `cache_safety.py` | Checksums, checks of compiled files, memory check |
 | `gothic_formats.py` | Read/write VDF and DAT |
 | `zpe_sigs.txt` | zParserExtender externals with argument types |
 

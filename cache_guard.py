@@ -14,12 +14,15 @@ Checks:
   2. if the compile was made in another folder: no mod there is newer than the compile and
      the copy has the same mod files;
   3. Data VDFs and System\\Autorun were not changed after the build (new/updated mod);
-  4. zParserExtender.dll is pinned to the address stored in the DAT, ASLR off;
+  4. zParserExtender.dll is pinned to the address stored in the DAT, ASLR off; the cache, the DLL
+     and the event scripts still have the checksums recorded by the build (cache_safety.py);
   5. SystemPack.ini has CompileDat/CompileOU off;
   6. saves: every save slot is tagged with the cache build it was made with; saves from
      another build or of unknown origin are reported before launch.
 At launch the real load address of zParserExtender.dll is read from the running process;
 if Windows put it elsewhere the game is stopped before the scripts run (it would crash anyway).
+Then the scripts in the game's memory are compared with the cache, read only (watch_memory()).
+A damaged cache is rebuilt like a stale one, usually from a kept compile within seconds.
 """
 import contextlib
 import ctypes
@@ -27,8 +30,10 @@ import hashlib
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from ctypes import wintypes
@@ -36,6 +41,8 @@ from pathlib import Path
 
 DIS = "_fastload_disabled"
 SAVE_TAGS = "_fastload_saves.json"
+MANIFEST_COPY = "manifest.copy.json"  # of a finished build, in case manifest.json gets damaged
+LAUNCH_LOG = "_fastload_launch.log"
 CACHE_VDF = "zzz_fastload_cache.vdf"
 ZPE = Path("System") / "Autorun" / "zParserExtender.dll"
 EDITED = Path("_work") / "Data" / "Scripts" / "_compiled" / "GOTHIC.EDITED.DAT"
@@ -89,13 +96,63 @@ def cache_id(game):
     return h.hexdigest()[:12]
 
 
+def tools():
+    """Let the other modules of these tools be imported, wherever Python was started from."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+
+
+def read_manifest(p):
+    tools()
+    from cache_safety import safe_rel
+    man = json.loads(p.read_text(encoding="utf-8"))
+    bad = [r for r in man["moved"] + man["created"] if not safe_rel(r)]
+    if bad:  # undo moves and deletes these files: never outside the game folder
+        raise ValueError(f"недопустимый путь {bad[0]!r}")
+    return man
+
+
 def load_manifest(game):
     p = game / DIS / "manifest.json"
-    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
+    if not p.exists():
+        return None
+    try:
+        return read_manifest(p)
+    except (ValueError, KeyError, TypeError) as e:
+        try:
+            return read_manifest(p.with_name(MANIFEST_COPY))
+        except (OSError, ValueError, KeyError, TypeError):
+            raise SystemExit(f"Повреждён файл {p}:\n{e}\n\nУбранные моды целы, они лежат в {DIS}. Верните их в "
+                             "Data вручную или возьмите новую копию игры.") from None
 
 
-def write_manifest(game, man):
-    (game / DIS / "manifest.json").write_text(json.dumps(man, indent=1, ensure_ascii=False), encoding="utf-8")
+def write_manifest(game, man, finished=False):
+    tools()
+    from cache_safety import write_atomic
+    data = json.dumps(man, indent=1, ensure_ascii=False).encode("utf-8")
+    write_atomic(game / DIS / "manifest.json", data)
+    if finished:
+        write_atomic(game / DIS / MANIFEST_COPY, data)
+
+
+def own_files(man):
+    """What the build made and the game runs: the cache, the pinned DLL and the event scripts."""
+    return [r for r in man["created"] if r not in man["moved"] and
+            (Path(r).name == CACHE_VDF or Path(r).parts[:2] == ("System", "Autorun"))]
+
+
+def damaged(game, man):
+    """Files of the cache whose content is not what the build wrote (missing ones are found by date)."""
+    tools()
+    from cache_safety import checksum
+    return [r for r, want in man.get("checksums", {}).items()
+            if safe_rel_exists(game, r) and checksum(game / r) != want]
+
+
+def safe_rel_exists(game, rel):
+    from cache_safety import safe_rel
+    return safe_rel(rel) and (game / rel).is_file()
 
 
 def compile_flags_on(game):
@@ -177,15 +234,20 @@ def check(game, with_saves=True):
     # 4. DLL
     zpe = game / ZPE
     if not zpe.exists():
-        add(ERR, r"нет System\Autorun\zParserExtender.dll — игра вылетит")
+        add(STALE, r"нет System\Autorun\zParserExtender.dll (её мог убрать антивирус)")
     else:
         base, chars = pe_info(zpe)
         if base != man.get("zpe_base"):
-            add(ERR, f"zParserExtender.dll закреплена на {base:#x}, а кэш ждёт {man.get('zpe_base', 0):#x}")
+            add(STALE, f"zParserExtender.dll закреплена на {base:#x}, а кэш ждёт {man.get('zpe_base', 0):#x}")
         elif chars & 0x40:
-            add(ERR, "у zParserExtender.dll включён ASLR")
+            add(STALE, "у zParserExtender.dll включён ASLR")
         else:
             add(OK, f"zParserExtender.dll закреплена на {base:#x}")
+    broken = damaged(game, man)
+    if broken:
+        add(STALE, "файлы кэша повреждены (содержимое не то, что записала сборка):\n      " + "\n      ".join(broken))
+    elif "checksums" in man:
+        add(OK, "контрольные суммы файлов кэша совпадают")
 
     # 5. SystemPack.ini
     on = compile_flags_on(game)
@@ -230,18 +292,24 @@ def save_slots(game):
 
 
 def load_tags(game):
-    p = game / SAVE_TAGS
-    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    try:
+        tags = json.loads((game / SAVE_TAGS).read_text(encoding="utf-8"))
+        return {k: v for k, v in tags.items() if isinstance(v, dict) and {"cache", "mtime"} <= v.keys()}
+    except (OSError, ValueError, AttributeError):  # no tags yet, or damaged: the saves count as unknown
+        return {}
 
 
 def tag_new_saves(game, since, cid):
+    from cache_safety import write_atomic
     tags = load_tags(game)
     new = []
     for slot, mtime in save_slots(game).items():
-        if mtime >= since - 1:
-            tags[slot] = {"cache": cid, "mtime": mtime}
+        tag = {"cache": cid, "mtime": mtime}
+        if mtime >= since - 1 and tags.get(slot) != tag:
+            tags[slot] = tag
             new.append(slot)
-    (game / SAVE_TAGS).write_text(json.dumps(tags, indent=1, ensure_ascii=False), encoding="utf-8")
+    if new:
+        write_atomic(game / SAVE_TAGS, json.dumps(tags, indent=1, ensure_ascii=False).encode("utf-8"))
     return new
 
 
@@ -259,8 +327,34 @@ def stamp(game):
     man["zpe_base"] = zpe_patch.dat_base(Dat(v.read("_WORK/DATA/SCRIPTS/_COMPILED/GOTHIC.DAT")))
     v.close()
     man["cache_id"] = cache_id(game)
-    write_manifest(game, man)
+    add_checksums(game, man)
     print(f"записано: {len(man['fingerprint'])} файлов, адрес DLL {man['zpe_base']:#x}, сборка кэша {man['cache_id']}")
+
+
+def add_checksums(game, man):
+    from cache_safety import checksum
+    man["checksums"] = {r: checksum(game / r) for r in own_files(man)}
+    write_manifest(game, man, finished=True)
+
+
+def adopt(game, man):
+    """A cache built by v1.5.0 or older has no checksums. Check its content the long way once and
+    record them. Returns what is wrong with the cache, or None."""
+    if "checksums" in man:
+        return None
+    import build_cache
+    import zpe_patch
+    try:
+        if cache_id(game) != man.get("cache_id"):
+            return "файл кэша повреждён: содержимое не то, что записала сборка"
+        with contextlib.suppress(SystemExit):  # the original DLL is not at hand: nothing to compare with
+            dll = zpe_patch.rebase(zpe_patch.fix(build_cache.original_zpe(game)), man["zpe_base"])
+            if (game / ZPE).read_bytes() != dll:
+                return "zParserExtender.dll не та, что записала сборка"
+    except (ValueError, IndexError, KeyError, struct.error) as e:
+        return f"файл кэша повреждён: {e}"
+    add_checksums(game, man)
+    return None
 
 
 # ---------- launch ----------
@@ -395,6 +489,10 @@ def compile_scripts(game):
     if not ok:
         raise SystemExit("компиляция не завершилась: игра закрылась раньше, или прошло больше "
                          f"{COMPILE_TIMEOUT // 60} минут")
+    from cache_safety import check_compiled
+    bad = check_compiled([game / p for p in EDITED_ALL])
+    if bad:  # the game crashed or the disk filled up while it was writing
+        raise SystemExit(f"игра записала скомпилированный файл не полностью ({bad})")
 
 
 def short_reason(r):
@@ -409,7 +507,9 @@ def remember_compile(game, man):
     trying a script mod and removing it again, then needs no new compile. Never stops the launch."""
     try:
         import build_cache
-        if Path(man["source"]) == game and not build_cache.compiled_ids(game):
+        from cache_safety import check_compiled
+        if Path(man["source"]) == game and not build_cache.compiled_ids(game) \
+                and not check_compiled([game / p for p in EDITED_ALL]):
             build_cache.keep_compiled(game, build_cache.scripts_id(game, man))
     except Exception:  # noqa: BLE001 (disk full, unreadable file...: only a later rebuild gets slower)
         pass
@@ -489,6 +589,9 @@ def launch(game, rebuilt=False, confirmed=False):
     errs = [m for lvl, m in res if lvl == ERR]
     stale = [m for lvl, m in res if lvl == STALE]
     warns = [m for lvl, m in res if lvl == WARN]
+    if not errs and not stale:
+        bad = adopt(game, load_manifest(game))
+        stale = [bad] if bad else []
     if errs or (stale and rebuilt):
         msg("Кэш нельзя использовать:\n\n• " + "\n\n• ".join(stale + errs) + "\n\nИгра не запущена.")
         return 1
@@ -513,7 +616,7 @@ def launch(game, rebuilt=False, confirmed=False):
         end = want + image_size(game / ZPE)
         busy = [f"{n} ({b:#x}-{b + s:#x})" for n, b, s in mods
                 if b < end and want < b + s and n.lower() != "zparserextender.dll"]
-        log = game / "_fastload_launch.log"
+        log = game / LAUNCH_LOG
         with open(log, "a", encoding="utf-8") as f:
             f.write(time.strftime("%Y-%m-%d %H:%M:%S") + f" zParserExtender at {base:#x}, want {want:#x}\n")
             for n, b, s in sorted(mods, key=lambda m: m[1]):
@@ -524,9 +627,41 @@ def launch(game, rebuilt=False, confirmed=False):
         return 1
     if base is None and proc.poll() is None:
         msg("Не удалось увидеть zParserExtender.dll в процессе игры за 3 минуты — адрес не проверен.")
-    proc.wait()
+    if base is not None:
+        watch_memory(game, proc)
+    while proc.poll() is None:
+        # tag while the game runs: a power cut or a killed launcher must not leave saves unknown
+        tag_new_saves(game, started, man.get("cache_id"))
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=20)
     tag_new_saves(game, started, man.get("cache_id"))
     return 0
+
+
+def watch_memory(game, proc, limit=600):
+    """Wait until the cached scripts are in the game and compare them with the cache (read only).
+    The result goes to the log; the player is told only about a real shift. Never stops the game."""
+    from cache_safety import memory_ready, memory_report
+    from gothic_formats import Dat, Vdf
+    shifted, text = [], "не проверена: скрипты не появились в памяти"
+    try:
+        with Vdf(game / "Data" / CACHE_VDF) as v:
+            dat = Dat(v.read("_WORK/DATA/SCRIPTS/_COMPILED/GOTHIC.DAT"))
+        end = time.time() + limit
+        while proc.poll() is None and time.time() < end:
+            if memory_ready(proc.pid, len(dat.symbols), len(dat.code)):
+                shifted, text = memory_report(proc.pid, dat)
+                break
+            time.sleep(2)
+    except Exception as e:  # noqa: BLE001 (a failed check must not disturb the game)
+        shifted, text = [], f"не проверена: {e}"
+    with contextlib.suppress(OSError), open(game / LAUNCH_LOG, "a", encoding="utf-8") as f:
+        f.write(time.strftime("%Y-%m-%d %H:%M:%S") + f" память игры: {text}\n")
+    if shifted:
+        threading.Thread(target=msg, daemon=True, args=(
+            "Скрипты в памяти игры не совпадают с кэшем: сдвинуты номера символов.\n\nНЕ СОХРАНЯЙТЕСЬ и закройте "
+            f"игру. Удалите папку _fastload_compiled и соберите кэш заново (--undo, затем install.bat). "
+            f"Подробности — в {LAUNCH_LOG}.",)).start()
 
 
 def is_game(p):
@@ -686,7 +821,15 @@ def main():
         if lock is None:
             msg("Лаунчер уже работает: идёт игра или пересборка кэша. Дождитесь, пока он закончит.")
             sys.exit(1)
-        sys.exit(launch(game))
+        try:
+            code = launch(game)
+        except SystemExit as e:  # the launcher has no console: say why nothing starts
+            msg(str(e.code))
+            code = 1
+        except Exception:  # noqa: BLE001
+            msg("Лаунчер остановился из-за ошибки:\n\n" + traceback.format_exc()[-1500:])
+            code = 1
+        sys.exit(code)
     else:
         res = check(game)
         for lvl, m in res:

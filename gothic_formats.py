@@ -77,9 +77,14 @@ class Vdf:
         if total != size:
             raise ValueError(f"{name}: unknown packed format")
         out = []
+        left = size
         for _ in range(blocks):
             _plain, packed, _plain2 = struct.unpack("<3I", self.f.read(12))
-            out.append(zlib.decompress(self.f.read(packed)))
+            # never unpack more than the catalog promises (a damaged or hostile archive)
+            out.append(zlib.decompressobj().decompress(self.f.read(packed), left + 1))
+            left -= len(out[-1])
+            if left < 0:
+                raise ValueError(f"{name}: damaged packed file")
         data = b"".join(out)
         if len(data) != size:
             raise ValueError(f"{name}: damaged packed file")
