@@ -23,6 +23,7 @@ At launch the real load address of zParserExtender.dll is read from the running 
 if Windows put it elsewhere the game is stopped before the scripts run (it would crash anyway).
 Then the scripts in the game's memory are compared with the cache, read only (watch_memory()).
 A damaged cache is rebuilt like a stale one, usually from a kept compile within seconds.
+All of it is written to one log, GAME_DIR\\_fastload_launch.log (fastload_log.py).
 """
 import contextlib
 import ctypes
@@ -30,19 +31,21 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
 import threading
 import time
-import traceback
 from ctypes import wintypes
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fastload_log import ENDED, LOG, NAME as LAUNCH_LOG, STARTED, duration, error_text, exit_text  # noqa: E402
 
 DIS = "_fastload_disabled"
 SAVE_TAGS = "_fastload_saves.json"
 MANIFEST_COPY = "manifest.copy.json"  # of a finished build, in case manifest.json gets damaged
-LAUNCH_LOG = "_fastload_launch.log"
 CACHE_VDF = "zzz_fastload_cache.vdf"
 ZPE = Path("System") / "Autorun" / "zParserExtender.dll"
 EDITED = Path("_work") / "Data" / "Scripts" / "_compiled" / "GOTHIC.EDITED.DAT"
@@ -50,6 +53,8 @@ IGNORE = {"desktop.ini", "thumbs.db"}
 ERR, WARN, OK = "ОШИБКА", "внимание", "ok"
 STALE = "УСТАРЕЛ"  # an error that a rebuild fixes (see rebuild())
 TITLE = "Gothic II — быстрая загрузка"
+SEND_LOG = (f"\n\nНужна помощь? Пришлите файл {LAUNCH_LOG} из папки игры: в нём записано всё, "
+            "что делал лаунчер.")
 
 
 # ---------- helpers ----------
@@ -406,12 +411,19 @@ def image_size(path):
     return int.from_bytes(d[opt + 56:opt + 60], "little")
 
 
-def msg(text, ask=False):
+def msg(text, ask=False, log=None):
+    """Show a window (or print in a console); the answer when ask. The window goes to the log too:
+    log is a short form of a text whose details are there already."""
+    LOG.note("окно: " + (log or text.replace(SEND_LOG, "")))
     if not sys.stdout or not sys.stdout.isatty():
         flags = (0x4 | 0x30) if ask else 0x40
-        return ctypes.windll.user32.MessageBoxW(None, text, TITLE, flags | 0x10000) == 6
-    print(text)
-    return input("Продолжить? [y/N] ").strip().lower() in ("y", "д", "yes", "да") if ask else True
+        yes = ctypes.windll.user32.MessageBoxW(None, text, TITLE, flags | 0x10000) == 6
+    else:
+        print(text)
+        yes = input("Продолжить? [y/N] ").strip().lower() in ("y", "д", "yes", "да") if ask else True
+    if ask:
+        LOG.note(f"ответ игрока: {'да' if yes else 'нет'}")
+    return yes
 
 
 # ---------- automatic rebuild ----------
@@ -487,6 +499,10 @@ def compile_scripts(game):
         set_compile_flags(game, False)
     print(f"  компиляция {'готова' if ok else 'НЕ завершилась'} за {int(time.time() - started)} с")
     if not ok:
+        for f in EDITED_ALL:
+            p = game / f
+            print(f"    {f.name}:", "записан" if p.exists() and p.stat().st_mtime > started else "НЕ записан")
+        game_end(game, proc.returncode, started)
         raise SystemExit("компиляция не завершилась: игра закрылась раньше, или прошло больше "
                          f"{COMPILE_TIMEOUT // 60} минут")
     from cache_safety import check_compiled
@@ -495,11 +511,11 @@ def compile_scripts(game):
         raise SystemExit(f"игра записала скомпилированный файл не полностью ({bad})")
 
 
-def short_reason(r):
+def short_reason(r, limit=12):
     """Drop the manual instructions from a check message and cap long file lists."""
     r = re.split(r"\s+—\s+выполните|\n\s+(?:выполните|скомпилируйте)", r)[0]
     lines = r.split("\n")
-    return "\n".join(lines[:12] + ([f"      … и ещё {len(lines) - 12}"] if len(lines) > 12 else []))
+    return "\n".join(lines[:limit] + ([f"      … и ещё {len(lines) - limit}"] if len(lines) > limit else []))
 
 
 def remember_compile(game, man):
@@ -524,11 +540,13 @@ def rebuild(game, reasons, confirmed=False):
     import build_cache
     sid = build_cache.scripts_id(game, load_manifest(game))
     ready = build_cache.has_compiled(game, sid)
+    LOG.note(f"решение: пересобрать кэш; набор скриптов {sid}: "
+             + ("уже компилировался, компиляция не нужна" if ready else "новый, нужна компиляция (10–15 минут)"))
     if not ready and not confirmed and not msg("Кэш нужно пересобрать:\n\n• " + "\n\n• ".join(map(short_reason, reasons)) +
                "\n\nПересобрать автоматически?\n\nИгра один раз запустится обычным способом и скомпилирует "
                "скрипты: 10–15 минут, на экране будет заставка загрузки. Ничего не нажимайте. Когда "
                "компиляция закончится, лаунчер сам закроет игру, соберёт кэш и запустит её уже быстро.",
-               ask=True):
+               ask=True, log="вопрос, пересобрать ли кэш (с компиляцией)"):
         return False
     if game_running():
         msg("Сначала закройте игру (Gothic2.exe), потом запустите лаунчер ещё раз.")
@@ -537,13 +555,10 @@ def rebuild(game, reasons, confirmed=False):
         msg(r"Нет System\SystemPack.ini — это не игра с Union, или её ни разу не запускали. "
             "Запустите её один раз обычным способом.")
         return False
-    log = game / "_fastload_rebuild.log"
     bat = game / build_cache.LAUNCHER
     bat_bytes = bat.read_bytes() if bat.exists() else None
-    with open(log, "a", encoding="utf-8") as f, contextlib.redirect_stdout(f):
-        print(time.strftime("%Y-%m-%d %H:%M:%S"), "пересборка кэша")
-        for r in reasons:
-            print("  причина:", short_reason(r))
+    started = time.time()
+    with contextlib.redirect_stdout(LOG):
         fail = None
         try:
             if load_manifest(game) is not None:
@@ -565,7 +580,7 @@ def rebuild(game, reasons, confirmed=False):
         except SystemExit as e:
             fail = str(e.code if e.code is not None else e)
         except Exception:
-            fail = traceback.format_exc()
+            fail = error_text()
         state = "Копия осталась обычной игрой без кэша (скрипты компилируются при каждом запуске)."
         if fail:
             print("  ОШИБКА:", fail)
@@ -579,8 +594,9 @@ def rebuild(game, reasons, confirmed=False):
                     state = ("Откат тоже не удался: закройте игру и запустите лаунчер ещё раз, "
                              "он предложит пересборку и сначала всё вернёт.")
     if fail:
-        msg(f"Пересборка не удалась:\n\n{fail.strip()[-600:]}\n\n{state} Подробности — в {log.name}.")
+        msg(f"Пересборка не удалась:\n\n{fail.strip()[-600:]}\n\n{state}{SEND_LOG}", log=f"пересборка не удалась. {state}")
         return False
+    LOG.note(f"кэш пересобран за {duration(time.time() - started)}")
     return True
 
 
@@ -592,18 +608,22 @@ def launch(game, rebuilt=False, confirmed=False):
     if not errs and not stale:
         bad = adopt(game, load_manifest(game))
         stale = [bad] if bad else []
+    log_state(game, res, stale)
     if errs or (stale and rebuilt):
-        msg("Кэш нельзя использовать:\n\n• " + "\n\n• ".join(stale + errs) + "\n\nИгра не запущена.")
+        msg("Кэш нельзя использовать:\n\n• " + "\n\n• ".join(stale + errs) + f"\n\nИгра не запущена.{SEND_LOG}",
+            log="кэш нельзя использовать, игра не запущена")
         return 1
     if stale:
         return launch(game, rebuilt=True) if rebuild(game, stale, confirmed) else 1
-    if warns and not msg("• " + "\n\n• ".join(warns) + "\n\nВсё равно запустить игру?", ask=True):
+    if warns and not msg("• " + "\n\n• ".join(warns) + "\n\nВсё равно запустить игру?", ask=True,
+                         log="вопрос, запустить ли игру несмотря на предупреждения"):
         return 1
     man = load_manifest(game)
     remember_compile(game, man)
     want = man["zpe_base"]
     started = time.time()
     proc = subprocess.Popen([str(game / "System" / "Gothic2.exe")], cwd=str(game / "System"))
+    LOG.note(STARTED)
     base = None
     while proc.poll() is None and time.time() - started < 180:
         base = module_base(proc.pid, "zParserExtender.dll")
@@ -613,29 +633,71 @@ def launch(game, rebuilt=False, confirmed=False):
     if base is not None and base != want:
         mods = modules(proc.pid) or []
         proc.kill()
+        LOG.note(f"zParserExtender.dll загрузилась на {base:#x}, а нужно {want:#x}. Модули игры:\n"
+                 + "\n".join(f"{b:#010x}-{b + s:#010x} {n}" for n, b, s in sorted(mods, key=lambda m: m[1])))
+        LOG.note(f"игра остановлена лаунчером{ENDED}{duration(time.time() - started)}")
         end = want + image_size(game / ZPE)
         busy = [f"{n} ({b:#x}-{b + s:#x})" for n, b, s in mods
                 if b < end and want < b + s and n.lower() != "zparserextender.dll"]
-        log = game / LAUNCH_LOG
-        with open(log, "a", encoding="utf-8") as f:
-            f.write(time.strftime("%Y-%m-%d %H:%M:%S") + f" zParserExtender at {base:#x}, want {want:#x}\n")
-            for n, b, s in sorted(mods, key=lambda m: m[1]):
-                f.write(f"    {b:#010x}-{b + s:#010x} {n}\n")
         msg(f"zParserExtender.dll загрузилась по адресу {base:#x} вместо {want:#x}: место в памяти было "
             f"занято{(': ' + ', '.join(busy)) if busy else ''}. Игра остановлена до загрузки скриптов, "
-            f"иначе она бы вылетела. Попробуйте ещё раз (список модулей — в {log.name}).")
+            f"иначе она бы вылетела. Попробуйте ещё раз.{SEND_LOG}")
         return 1
     if base is None and proc.poll() is None:
         msg("Не удалось увидеть zParserExtender.dll в процессе игры за 3 минуты — адрес не проверен.")
     if base is not None:
+        LOG.note(f"zParserExtender.dll на своём адресе {base:#x}")
         watch_memory(game, proc)
+
+    def tag():
+        new = tag_new_saves(game, started, man.get("cache_id"))
+        if new:
+            LOG.note("новые сохранения: " + ", ".join(new))
     while proc.poll() is None:
-        # tag while the game runs: a power cut or a killed launcher must not leave saves unknown
-        tag_new_saves(game, started, man.get("cache_id"))
+        tag()  # while the game runs: a power cut or a killed launcher must not leave saves unknown
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=20)
-    tag_new_saves(game, started, man.get("cache_id"))
+    tag()
+    game_end(game, proc.poll(), started)
     return 0
+
+
+def log_state(game, res, stale):
+    """The state of this copy before the start: the build, the mods and what the checks found."""
+    with contextlib.suppress(Exception):  # only a log: never stops the launch
+        man = load_manifest(game)
+        if man is None:
+            LOG.note("кэш: не собран")
+        elif "cache_id" not in man:
+            LOG.note("кэш: сборка не закончена")
+        else:
+            LOG.note(f"кэш: сборка {man['cache_id']}, компиляция от "
+                     + time.strftime("%Y-%m-%d %H:%M", time.localtime(man["edited"][1]))
+                     + ("" if Path(man["source"]) == game else f" из папки {man['source']}"))
+        import build_cache
+        LOG.mods([(rel, *file_stamp(p)) for rel, p in build_cache.mod_files(game, man).items()])
+        LOG.note(f"сохранений: {len(save_slots(game))}, свободно на диске {shutil.disk_usage(game).free / 2**30:.0f} ГБ")
+        found = [f"[{lvl}] {short_reason(m, 60)}" for lvl, m in res if lvl != OK]
+        found += [f"[{STALE}] {m}" for m in stale if m not in [x for _, x in res]]
+        LOG.note("проверки: " + ("\n".join(["найдено", *found]) if found else "всё в порядке"))
+
+
+RENDERER_LOG = Path("System") / "Log.txt"  # GD3D11, if the player has it
+
+
+def game_end(game, code, started):
+    """How the game ended. After a bad end also the errors in the renderer's log, if it has any."""
+    LOG.note(f"игра {exit_text(code or 0)}{ENDED}{duration(time.time() - started)}")
+    if code:
+        with contextlib.suppress(OSError):
+            p = game / RENDERER_LOG
+            if p.stat().st_mtime >= started:
+                tail = p.read_bytes().decode("utf-8", "replace").splitlines()[-200:]
+                # without what it writes in a healthy game, the list of the loaded DLLs and the user name
+                tail = [x[:300] for x in tail
+                        if x.strip() and not re.match(r"Info:|Warning:|STACK:.*(SymType|SymInit|UserNam)", x)]
+                if tail:
+                    LOG.note(f"последние ошибки в {RENDERER_LOG}:\n" + "\n".join(tail[-10:]))
 
 
 def watch_memory(game, proc, limit=600):
@@ -655,13 +717,12 @@ def watch_memory(game, proc, limit=600):
             time.sleep(2)
     except Exception as e:  # noqa: BLE001 (a failed check must not disturb the game)
         shifted, text = [], f"не проверена: {e}"
-    with contextlib.suppress(OSError), open(game / LAUNCH_LOG, "a", encoding="utf-8") as f:
-        f.write(time.strftime("%Y-%m-%d %H:%M:%S") + f" память игры: {text}\n")
+    LOG.note(f"память игры: {text}")
     if shifted:
         threading.Thread(target=msg, daemon=True, args=(
             "Скрипты в памяти игры не совпадают с кэшем: сдвинуты номера символов.\n\nНЕ СОХРАНЯЙТЕСЬ и закройте "
-            f"игру. Удалите папку _fastload_compiled и соберите кэш заново (--undo, затем install.bat). "
-            f"Подробности — в {LAUNCH_LOG}.",)).start()
+            f"игру. Удалите папку _fastload_compiled и соберите кэш заново (--undo, затем install.bat).{SEND_LOG}",
+            )).start()
 
 
 def is_game(p):
@@ -756,6 +817,7 @@ def setup(game):
         msg(f"{game}\n\nЭто не папка Gothic II: Ночь Ворона (нет System\\Gothic2.exe или Data).\n\n"
             "Распакуйте архив в папку КОПИИ игры и запустите install.bat оттуда.")
         return 1
+    LOG.start(game, "установка (install.bat)")
     if not (game / "System" / "SystemPack.ini").exists():
         msg("Нет System\\SystemPack.ini: не установлен Union, или игру ни разу не запускали.\n\n"
             "Запустите её один раз обычным способом, закройте и запустите install.bat снова.")
@@ -771,12 +833,14 @@ def setup(game):
                    "«Please restart the game» — просто OK). Потом игра сама закроется и запустится "
                    "уже быстро.\n\n"
                    f"На рабочем столе появится ярлык «{SHORTCUT[:-4]}» — дальше запускайте игру им.",
-                   ask=True):
+                   ask=True, log="вопрос, установить ли быструю загрузку в эту папку" + (" (папка Steam!)" if warn else "")):
             return 1
     lock = single_instance(game)
     if lock is None:
         msg("Лаунчер уже работает: идёт игра или пересборка кэша. Дождитесь, пока он закончит.")
         return 1
+    LOG.trim()
+    LOG.note(LOG.before)
     build_cache.write_launcher(game)
     if make_shortcut(game) is None:
         msg(f"Ярлык на рабочем столе создать не удалось. Запускайте игру через {build_cache.LAUNCHER} "
@@ -798,38 +862,47 @@ def single_instance(game):
     return f
 
 
+def guarded(run, what):
+    """Exit code of run(). The launcher has no console: an error is shown in a window and logged."""
+    try:
+        return run()
+    except SystemExit as e:
+        if not isinstance(e.code, str):
+            return e.code or 0
+        msg(e.code + SEND_LOG)
+    except Exception:  # noqa: BLE001
+        text = error_text()
+        LOG.note(text)
+        msg(f"{what} из-за ошибки:\n\n{text}{SEND_LOG}", log=f"{what} из-за ошибки")
+    return 1
+
+
+def run_launcher(game):
+    LOG.start(game, "запуск")
+    lock = single_instance(game)
+    if lock is None:
+        msg("Лаунчер уже работает: идёт игра или пересборка кэша. Дождитесь, пока он закончит.")
+        return 1
+    LOG.trim()
+    LOG.note(LOG.before)
+    return launch(game)
+
+
 def main():
     if sys.stdout:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     if sys.argv[1:2] == ["setup"] and len(sys.argv) <= 3:
         if to_windows():
             sys.exit(0)
-        try:
-            sys.exit(install(Path(sys.argv[2].strip('"')) if len(sys.argv) == 3 else None))
-        except SystemExit:
-            raise
-        except BaseException:
-            msg("Установка остановилась из-за ошибки:\n\n" + traceback.format_exc()[-1500:])
-            sys.exit(1)
+        game = Path(sys.argv[2].strip('"')) if len(sys.argv) == 3 else None
+        sys.exit(guarded(lambda: install(game), "Установка остановилась"))
     if len(sys.argv) < 3 or sys.argv[1] not in ("check", "stamp", "launch"):
         sys.exit(__doc__)
     game = Path(sys.argv[2]).resolve()
     if sys.argv[1] == "stamp":
         stamp(game)
     elif sys.argv[1] == "launch":
-        lock = single_instance(game)
-        if lock is None:
-            msg("Лаунчер уже работает: идёт игра или пересборка кэша. Дождитесь, пока он закончит.")
-            sys.exit(1)
-        try:
-            code = launch(game)
-        except SystemExit as e:  # the launcher has no console: say why nothing starts
-            msg(str(e.code))
-            code = 1
-        except Exception:  # noqa: BLE001
-            msg("Лаунчер остановился из-за ошибки:\n\n" + traceback.format_exc()[-1500:])
-            code = 1
-        sys.exit(code)
+        sys.exit(guarded(lambda: run_launcher(game), "Лаунчер остановился"))
     else:
         res = check(game)
         for lvl, m in res:

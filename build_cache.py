@@ -23,6 +23,7 @@ version the cache was built from goes to GAME_DIR\\_fastload_replaced (see undo_
 Compiled scripts are kept in GAME_DIR\\_fastload_compiled, one folder per set of scripts
 (scripts_id()), so the launcher compiles again only when the scripts really changed.
 """
+import contextlib
 import hashlib
 import json
 import os
@@ -39,6 +40,7 @@ sys.path.insert(0, str(HERE))
 import cache_guard  # noqa: E402
 import cache_safety  # noqa: E402
 import zpe_patch  # noqa: E402
+from fastload_log import LOG, Tee, error_text  # noqa: E402
 from gothic_formats import ENC, OP_CALL, T_FUNC, F_EXTERNAL, Dat, Vdf, dos_time, pack_tree  # noqa: E402
 
 KEEP_PARSERS = {"MENU", "MUSIC", "SFX", "CAMERA", "FIGHT"}
@@ -541,13 +543,20 @@ def main():
     game = Path(args[0]).resolve()
     if not (game / "Data").is_dir():
         sys.exit("это не папка игры (нет Data)")
-    if "--undo" in sys.argv:
-        undo(game)
-        return
     source = game
     if "--source" in sys.argv:
         source = Path(sys.argv[sys.argv.index("--source") + 1]).resolve()
-    build(game, source)
+    undoing = "--undo" in sys.argv
+    LOG.start(game, "откат вручную (--undo)" if undoing else "сборка вручную (build_cache.py)")
+    try:
+        with contextlib.redirect_stdout(Tee(sys.stdout)):
+            undo(game) if undoing else build(game, source)
+    except SystemExit as e:
+        LOG.note(f"остановлено: {e.code}")
+        raise
+    except Exception:
+        LOG.note(error_text())
+        raise
 
 
 if __name__ == "__main__":

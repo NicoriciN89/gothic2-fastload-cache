@@ -25,6 +25,8 @@ These tools compile the scripts **once** (`CompileDat` / `CompileOU`) and then l
    - the game starts again, this time fast.
 4. From then on, start the game with the **desktop shortcut "Gothic II — быстрая загрузка"** (or `Start_Gothic_fastload.bat` in the copy folder).
 
+On its first start, Union may show a window in the copy: "Game system settings have been updated… Please restart the game". Just click OK; the compile goes on.
+
 If anything fails, the copy stays a normal game, and the shortcut offers to try again on the next launch.
 
 To undo everything: `python build_cache.py "D:\Gothic II fast" --undo`.
@@ -63,6 +65,18 @@ Savegames are tagged with the cache build they were made with, and you get a war
 
 Compiled files are checked for completeness before the build touches any mod, kept compiles have checksums, and `manifest.json` is written atomically with a spare copy.
 
+## If something goes wrong
+
+Send `_fastload_launch.log` from the copy folder, in the forum thread or in [Issues](https://github.com/NicoriciN89/gothic2-fastload-cache/issues). The launcher writes there what would otherwise have to be asked:
+- the versions of the tools and of Windows, and the list of mods with dates and sizes;
+- what the checks found, whether a compile was needed and why, and how the build went;
+- every window you saw and your answer;
+- how the game ended: a normal exit, closed by force, or a crash and its code.
+
+The log is written by itself on every start through the shortcut or `Start_Gothic_fastload.bat`. If you open `Gothic2.exe` directly, nobody writes it, but the launcher notices that on its next start and says so in the log.
+
+The Windows user name is cut out of the paths. The file stays small, old entries are removed. Earlier versions also wrote `_fastload_rebuild.log`; it is no longer used and can be deleted.
+
 ## Files
 
 | File | Purpose |
@@ -71,6 +85,7 @@ Compiled files are checked for completeness before the build touches any mod, ke
 | `build_cache.py` | Build the cache / undo (`--undo`) |
 | `cache_guard.py` | Checks, launcher, savegame tags |
 | `zpe_patch.py` | Patch and pin zParserExtender.dll |
+| `fastload_log.py` | The log for the player |
 | `cache_safety.py` | Checksums, checks of compiled files, memory check |
 | `gothic_formats.py` | Read/write VDF and DAT |
 | `zpe_sigs.txt` | zParserExtender externals with argument types |
