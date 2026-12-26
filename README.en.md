@@ -61,7 +61,7 @@ The launcher does not start the game with a bad cache. A stale or damaged cache 
 - the cache, the DLL or the event scripts are damaged (checksums, so damage that keeps size and date is found too);
 - CompileDat or CompileOU is still on.
 
-Savegames are tagged with the cache build they were made with, and you get a warning before loading one from another build. After start, the launcher checks where Windows actually loaded `zParserExtender.dll`. If the address is wrong, it stops the game before the scripts load. Once the scripts are loaded, it compares them in the game's memory with the cache (read only): symbol order and bytecode. The result is written to `_fastload_launch.log`; a message appears only if symbols are really shifted.
+Savegames are tagged with the cache build they were made with, and you get a warning before the start if some are from another build (once for each save). Before the start and after the game, changed saves are copied to `_fastload_saves_backup` (the last three versions of each); to restore one, close the game and copy the contents of its dated folder back into `Saves\<slot>`. After start, the launcher checks where Windows actually loaded `zParserExtender.dll`. If the address is wrong, it stops the game before the scripts load. Once the scripts are loaded, it compares them in the game's memory with the cache (read only): symbol order and bytecode. The result is written to `_fastload_launch.log`; a message appears only if symbols are really shifted.
 
 Compiled files are checked for completeness before the build touches any mod, kept compiles have checksums, and `manifest.json` is written atomically with a spare copy.
 

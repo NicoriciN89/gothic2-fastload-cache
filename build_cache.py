@@ -135,6 +135,8 @@ def fix_hook_chains(dat, raw):
     for s in dat.symbols:
         if s.type != T_FUNC or s.flags & F_EXTERNAL or s.address is None or "." in s.name:
             continue
+        if not s.name.upper().endswith("_OLD"):  # a mod's own function may call itself on purpose
+            continue
         older = dat.by_name.get(s.name.upper() + "_OLD")
         if older is None or older.address is None:
             continue
@@ -184,12 +186,8 @@ def mod_files(game, man=None):
                 files[rel] = game / cache_guard.DIS / rel
             elif action == "remove":
                 files.pop(rel, None)
-    scripts = game / "_work" / "Data" / "Scripts"
-    if scripts.is_dir():
-        files.update((str(p.relative_to(game)), p) for p in scripts.rglob("*")
-                     if p.is_file() and ".EDITED." not in p.name.upper())
-    return {rel: p for rel, p in files.items()
-            if p.suffix.lower() in (".vdf", ".mod", ".d", ".src", ".dll", ".dat", ".bin")}
+    files.update((str(p.relative_to(game)), p) for p in cache_guard.loose_scripts(game))
+    return {rel: p for rel, p in files.items() if p.suffix.lower() in cache_guard.SCRIPT_TYPES}
 
 
 def archive_digest(path):
@@ -479,12 +477,15 @@ def build(game, source):
 
 
 def write_launcher(game):
-    """GAME_DIR\\Start_Gothic_fastload.bat: starts the game through cache_guard.py (no console)."""
+    """GAME_DIR\\Start_Gothic_fastload.bat: starts the game through cache_guard.py (no console).
+    Paths inside the game folder are relative to the .bat: a renamed or copied folder starts itself."""
+    def place(p):
+        return "%~dp0" + str(p.relative_to(game)) if p.is_relative_to(game) else str(p).replace("%", "%%")
     pyw = Path(sys.executable).with_name("pythonw.exe")
-    pyw = f'"{pyw}"' if pyw.exists() else "pythonw"
+    pyw = f'"{place(pyw)}"' if pyw.exists() else "pythonw"
     bat = game / LAUNCHER
     bat.write_bytes(("@echo off\r\nchcp 65001 >nul\r\n"
-                     f'start "" {pyw} "{HERE / "cache_guard.py"}" launch "{game}"\r\n').encode("utf-8"))
+                     f'start "" {pyw} "{place(HERE / "cache_guard.py")}" launch "%~dp0."\r\n').encode("utf-8"))
     return bat
 
 

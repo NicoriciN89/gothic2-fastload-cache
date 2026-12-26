@@ -17,7 +17,7 @@ import time
 import traceback
 from pathlib import Path
 
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 NAME = "_fastload_launch.log"
 MAX_SIZE = 600_000   # bytes; a longer log is cut to about the half, whole blocks from the top
 HEAD = "======== "   # a block starts with this

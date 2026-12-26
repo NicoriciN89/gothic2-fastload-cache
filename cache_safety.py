@@ -138,24 +138,32 @@ def memory_ready(pid, symbols, code_size):
         return None
 
 
-def memory_report(pid, dat):
-    """Compare the scripts in the game with the cached DAT: (shifted, text).
+class Expected:
+    """What memory_report() needs of the cached DAT, without the 300 000 symbols themselves:
+    small enough to be kept while the game runs."""
+
+    def __init__(self, dat):
+        self.count, self.code = len(dat.symbols), dat.code
+        self.names = [(i, dat.symbols[i].name) for i in [*range(0, self.count, SAMPLE), self.count - 1]]
+
+
+def memory_report(pid, want):
+    """Compare the scripts in the game with the cached DAT (Dat or Expected): (shifted, text).
     shifted: names of symbols that are not at their index (the one thing that would break saves)."""
+    dat = want if isinstance(want, Expected) else Expected(want)
     with Memory(pid) as mem:
         syms, count, code, size = parser_state(mem)
-        if count < len(dat.symbols) or size < len(dat.code):
+        if count < dat.count or size < len(dat.code):
             return ["<end>"], f"в памяти меньше скриптов, чем в кэше ({count} символов, {size} байт)"
-        ptrs = struct.unpack(f"<{len(dat.symbols)}I", mem.read(syms, 4 * len(dat.symbols)))
-        picked = [*range(0, len(dat.symbols), SAMPLE), len(dat.symbols) - 1]
+        ptrs = struct.unpack(f"<{dat.count}I", mem.read(syms, 4 * dat.count))
         shifted = []
-        for i in picked:
+        for i, want_name in dat.names:
             ptr, length = struct.unpack("<II", mem.read(ptrs[i] + 8, 8))
             name = mem.read(ptr, length) if ptr and 0 < length < 4096 else b""
-            want = dat.symbols[i].name
-            if name.decode("cp1251", "replace").upper() != want.upper() and not want.startswith("<noname"):
-                shifted.append(want)
+            if name.decode("cp1251", "replace").upper() != want_name.upper() and not want_name.startswith("<noname"):
+                shifted.append(want_name)
         live = b"".join(mem.read(code + o, min(1 << 20, len(dat.code) - o)) for o in range(0, len(dat.code), 1 << 20))
     diff = 0 if live == dat.code else sum(a != b for a, b in zip(live, dat.code))
-    text = f"символов {count} (в кэше {len(dat.symbols)}), сдвинуто {len(shifted)} из {len(picked)} проверенных, "
+    text = f"символов {count} (в кэше {dat.count}), сдвинуто {len(shifted)} из {len(dat.names)} проверенных, "
     return shifted, text + (f"байткод отличается в {diff} байтах из {len(live)} (мод правит скрипты во время игры?)"
                             if diff else f"байткод совпадает ({len(live)} байт)")

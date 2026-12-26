@@ -13,15 +13,18 @@ Checks:
   1. the cache was built from the latest compile (GOTHIC.EDITED.DAT unchanged);
   2. if the compile was made in another folder: no mod there is newer than the compile and
      the copy has the same mod files;
-  3. Data VDFs and System\\Autorun were not changed after the build (new/updated mod);
+  3. Data VDFs, System\\Autorun and the loose scripts in _work\\Data\\Scripts were not changed
+     after the build (new/updated mod);
   4. zParserExtender.dll is pinned to the address stored in the DAT, ASLR off; the cache, the DLL
      and the event scripts still have the checksums recorded by the build (cache_safety.py);
   5. SystemPack.ini has CompileDat/CompileOU off;
   6. saves: every save slot is tagged with the cache build it was made with; saves from
-     another build or of unknown origin are reported before launch.
+     another build or of unknown origin are reported before launch, once for each save.
 At launch the real load address of zParserExtender.dll is read from the running process;
 if Windows put it elsewhere the game is stopped before the scripts run (it would crash anyway).
-Then the scripts in the game's memory are compared with the cache, read only (watch_memory()).
+Then the scripts in the game's memory are compared with the cache, read only,
+and again after every new save and every 10 minutes (Watcher).
+Saves are copied to _fastload_saves_backup before the start and after the game (backup_saves()).
 A damaged cache is rebuilt like a stale one, usually from a kept compile within seconds.
 All of it is written to one log, GAME_DIR\\_fastload_launch.log (fastload_log.py).
 """
@@ -49,6 +52,12 @@ MANIFEST_COPY = "manifest.copy.json"  # of a finished build, in case manifest.js
 CACHE_VDF = "zzz_fastload_cache.vdf"
 ZPE = Path("System") / "Autorun" / "zParserExtender.dll"
 EDITED = Path("_work") / "Data" / "Scripts" / "_compiled" / "GOTHIC.EDITED.DAT"
+SCRIPT_TYPES = (".vdf", ".mod", ".d", ".src", ".dll", ".dat", ".bin")
+SAVE_BACKUP = "_fastload_saves_backup"
+KEEP_SAVES = 3              # versions of each save slot (about 20 MB each)
+BACKUP_FREE = 2 * 2**30     # no save copies when less than this is free on the disk
+MEMORY_EVERY = 600          # seconds between the memory checks while the game runs
+UNKNOWN = "?"               # origin of a save the player accepted without a known build
 IGNORE = {"desktop.ini", "thumbs.db"}
 ERR, WARN, OK = "ОШИБКА", "внимание", "ok"
 STALE = "УСТАРЕЛ"  # an error that a rebuild fixes (see rebuild())
@@ -76,6 +85,18 @@ def file_stamp(p):
 
 def fingerprint(game):
     return {str(p.relative_to(game)): file_stamp(p) for p in watched_files(game)}
+
+
+def loose_scripts(game):
+    """Scripts outside the archives: the game compiles on top of these DATs, so replacing one
+    (a manual update of a big mod) makes the cache stale just like a changed archive."""
+    root = game / "_work" / "Data" / "Scripts"
+    return sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in SCRIPT_TYPES
+                  and ".EDITED." not in p.name.upper()) if root.is_dir() else []
+
+
+def loose_stamps(game):
+    return {str(p.relative_to(game)): file_stamp(p) for p in loose_scripts(game)}
 
 
 def cache_id(game):
@@ -222,8 +243,11 @@ def check(game, with_saves=True):
             add(OK, f"моды совпадают с папкой компиляции ({len(man['moved'])} файлов)")
 
     # 3. unchanged since build
-    fp = man.get("fingerprint", {})
+    fp = dict(man.get("fingerprint", {}))
     now = fingerprint(game)
+    if "loose" in man:  # a cache built by v1.7.0 or older has none: see adopt()
+        fp.update(man["loose"])
+        now.update(loose_stamps(game))
     added = sorted(set(now) - set(fp))
     gone = sorted(set(fp) - set(now))
     changed = sorted(k for k in set(now) & set(fp) if now[k] != fp[k])
@@ -265,10 +289,12 @@ def check(game, with_saves=True):
     if with_saves:
         cid = man.get("cache_id")
         tags = load_tags(game)
-        foreign, unknown = [], []
+        foreign, unknown, accepted = [], [], []
         for slot, mtime in save_slots(game).items():
             tag = tags.get(slot)
-            if tag is None or tag["mtime"] != mtime:
+            if tag is not None and tag["mtime"] == mtime and cid and tag.get("accepted") == cid:
+                accepted.append(slot)
+            elif tag is None or tag["mtime"] != mtime or tag["cache"] == UNKNOWN:
                 unknown.append(slot)
             elif tag["cache"] != cid:
                 foreign.append(f"{slot} (сборка {tag['cache']})")
@@ -278,7 +304,9 @@ def check(game, with_saves=True):
         if unknown:
             add(WARN, "сохранения сделаны без кэша или до него (их происхождение неизвестно):\n      "
                 + "\n      ".join(unknown))
-        if not foreign and not unknown:
+        if accepted:
+            add(OK, "сохранения не из этой сборки, о которых вы уже знаете: " + ", ".join(accepted))
+        if not foreign and not unknown and not accepted:
             add(OK, "все сохранения сделаны с текущей сборкой кэша")
     return res
 
@@ -318,6 +346,50 @@ def tag_new_saves(game, since, cid):
     return new
 
 
+def accept_saves(game, cid):
+    """The player was warned about the saves of another origin and went on: do not ask about the same
+    saves again. A warning shown at every start is no longer read, and then a new one is missed."""
+    from cache_safety import write_atomic
+    tags = load_tags(game)
+    for slot, mtime in save_slots(game).items():
+        tag = tags.get(slot)
+        if tag is None or tag["mtime"] != mtime:
+            tag = tags[slot] = {"cache": UNKNOWN, "mtime": mtime}
+        if tag["cache"] != cid:
+            tag["accepted"] = cid
+    write_atomic(game / SAVE_TAGS, json.dumps(tags, indent=1, ensure_ascii=False).encode("utf-8"))
+
+
+def backup_saves(game):
+    """Copy every save slot changed since its last copy to _fastload_saves_backup\\SLOT\\DATE, keep the
+    last KEEP_SAVES of each. Only while the game is closed (a save is several files). Never stops the
+    launch. Copies of a slot the player deleted stay."""
+    root, made = game / SAVE_BACKUP, []
+    try:
+        for slot, mtime in save_slots(game).items():
+            src, home = game / "Saves" / slot, root / slot
+            dst = home / time.strftime("%Y-%m-%d_%H%M%S", time.localtime(mtime))
+            if dst.exists():
+                continue
+            if shutil.disk_usage(game).free < BACKUP_FREE:
+                LOG.note("сохранения не скопированы: на диске мало места")
+                break
+            tmp = root / "tmp"
+            shutil.rmtree(tmp, ignore_errors=True)
+            shutil.copytree(src, tmp)
+            home.mkdir(parents=True, exist_ok=True)
+            os.replace(tmp, dst)  # complete or not there at all
+            made.append(slot)
+            for old in sorted((d for d in home.iterdir() if re.fullmatch(r"\d{4}-\d\d-\d\d_\d{6}", d.name)
+                               and d != dst), reverse=True)[KEEP_SAVES - 1:]:
+                shutil.rmtree(old, ignore_errors=True)
+    except OSError as e:
+        LOG.note(f"сохранения скопированы не все: {e}")
+    if made:
+        LOG.note(f"копии сохранений ({SAVE_BACKUP}): " + ", ".join(made))
+    return made
+
+
 def stamp(game):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from gothic_formats import Dat, Vdf
@@ -327,6 +399,7 @@ def stamp(game):
         sys.exit("кэш не собран")
     source = Path(man["source"])
     man["fingerprint"] = fingerprint(game)
+    man["loose"] = loose_stamps(game)
     man["edited"] = file_stamp(source / EDITED)
     v = Vdf(game / "Data" / CACHE_VDF)  # the cached DAT (zParserExtender addresses retargeted)
     man["zpe_base"] = zpe_patch.dat_base(Dat(v.read("_WORK/DATA/SCRIPTS/_COMPILED/GOTHIC.DAT")))
@@ -343,11 +416,19 @@ def add_checksums(game, man):
 
 
 def adopt(game, man):
-    """A cache built by v1.5.0 or older has no checksums. Check its content the long way once and
-    record them. Returns what is wrong with the cache, or None."""
+    """A cache built by an older version lacks something the checks need: checksums (v1.5.0) or the
+    dates of the loose scripts (v1.7.0). Check its content the long way once and record them.
+    Returns what is wrong with the cache, or None."""
+    import build_cache
+    if "loose" not in man:
+        known = build_cache.compiled_ids(game) if Path(man["source"]) == game else set()
+        if known and build_cache.scripts_id(game, man) not in known:
+            return "скрипты игры изменились после сборки кэша (файлы в _work\\Data\\Scripts?)"
+        man["loose"] = loose_stamps(game)
+        if "checksums" in man:
+            write_manifest(game, man, finished=True)
     if "checksums" in man:
         return None
-    import build_cache
     import zpe_patch
     try:
         if cache_id(game) != man.get("cache_id"):
@@ -615,10 +696,15 @@ def launch(game, rebuilt=False, confirmed=False):
         return 1
     if stale:
         return launch(game, rebuilt=True) if rebuild(game, stale, confirmed) else 1
-    if warns and not msg("• " + "\n\n• ".join(warns) + "\n\nВсё равно запустить игру?", ask=True,
-                         log="вопрос, запустить ли игру несмотря на предупреждения"):
-        return 1
     man = load_manifest(game)
+    if warns:
+        if not msg("• " + "\n\n• ".join(warns) + "\n\nВсё равно запустить игру?\n\nЕсли да, об этих же "
+                   "сохранениях лаунчер больше не спросит.", ask=True,
+                   log="вопрос, запустить ли игру несмотря на предупреждения"):
+            return 1
+        with contextlib.suppress(OSError):
+            accept_saves(game, man.get("cache_id"))
+    backup_saves(game)
     remember_compile(game, man)
     want = man["zpe_base"]
     started = time.time()
@@ -645,20 +731,28 @@ def launch(game, rebuilt=False, confirmed=False):
         return 1
     if base is None and proc.poll() is None:
         msg("Не удалось увидеть zParserExtender.dll в процессе игры за 3 минуты — адрес не проверен.")
+    memory = Watcher(proc)
     if base is not None:
         LOG.note(f"zParserExtender.dll на своём адресе {base:#x}")
-        watch_memory(game, proc)
+        memory.start(game)
 
     def tag():
-        new = tag_new_saves(game, started, man.get("cache_id"))
+        # checked first: a save made with shifted scripts must not pass for a good one later
+        fresh = {s: t for s, t in save_slots(game).items() if t >= started - 1}
+        memory.check(force=fresh != tag.seen)
+        tag.seen = fresh
+        new = tag_new_saves(game, started, str(man.get("cache_id")) + ("-сдвиг" if memory.shifted else ""))
         if new:
             LOG.note("новые сохранения: " + ", ".join(new))
+    tag.seen = {}
     while proc.poll() is None:
         tag()  # while the game runs: a power cut or a killed launcher must not leave saves unknown
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=20)
     tag()
+    memory.summary()
     game_end(game, proc.poll(), started)
+    backup_saves(game)
     return 0
 
 
@@ -700,29 +794,63 @@ def game_end(game, code, started):
                     LOG.note(f"последние ошибки в {RENDERER_LOG}:\n" + "\n".join(tail[-10:]))
 
 
-def watch_memory(game, proc, limit=600):
-    """Wait until the cached scripts are in the game and compare them with the cache (read only).
-    The result goes to the log; the player is told only about a real shift. Never stops the game."""
-    from cache_safety import memory_ready, memory_report
-    from gothic_formats import Dat, Vdf
-    shifted, text = [], "не проверена: скрипты не появились в памяти"
-    try:
-        with Vdf(game / "Data" / CACHE_VDF) as v:
-            dat = Dat(v.read("_WORK/DATA/SCRIPTS/_COMPILED/GOTHIC.DAT"))
-        end = time.time() + limit
-        while proc.poll() is None and time.time() < end:
-            if memory_ready(proc.pid, len(dat.symbols), len(dat.code)):
-                shifted, text = memory_report(proc.pid, dat)
-                break
-            time.sleep(2)
-    except Exception as e:  # noqa: BLE001 (a failed check must not disturb the game)
-        shifted, text = [], f"не проверена: {e}"
-    LOG.note(f"память игры: {text}")
-    if shifted:
-        threading.Thread(target=msg, daemon=True, args=(
-            "Скрипты в памяти игры не совпадают с кэшем: сдвинуты номера символов.\n\nНЕ СОХРАНЯЙТЕСЬ и закройте "
-            f"игру. Удалите папку _fastload_compiled и соберите кэш заново (--undo, затем install.bat).{SEND_LOG}",
-            )).start()
+class Watcher:
+    """Compares the scripts in the running game with the cache (read only): when they have arrived,
+    after every new save and every MEMORY_EVERY seconds. The log gets the first result, any change and
+    a summary; the player is told only about a real shift, once. Never stops or disturbs the game."""
+
+    def __init__(self, proc):
+        self.proc, self.want, self.state = proc, None, None
+        self.shifted, self.count, self.last = False, 0, 0.0
+
+    def start(self, game, limit=600):
+        """Wait until the cached scripts are in the game and compare them for the first time."""
+        from cache_safety import Expected, memory_ready
+        from gothic_formats import Dat, Vdf
+        text = "не проверена: скрипты не появились в памяти"
+        try:
+            with Vdf(game / "Data" / CACHE_VDF) as v:
+                want = Expected(Dat(v.read("_WORK/DATA/SCRIPTS/_COMPILED/GOTHIC.DAT")))
+            end = time.time() + limit
+            while self.proc.poll() is None and time.time() < end:
+                if memory_ready(self.proc.pid, want.count, len(want.code)):
+                    self.want, text = want, None
+                    break
+                time.sleep(2)
+        except Exception as e:  # noqa: BLE001 (a failed check must not disturb the game)
+            text = f"не проверена: {e}"
+        if text:
+            LOG.note(f"память игры: {text}")
+        else:
+            self.check(force=True)
+
+    def check(self, force=False):
+        if self.want is None or self.proc.poll() is not None or (not force and time.time() - self.last < MEMORY_EVERY):
+            return
+        from cache_safety import memory_report
+        self.last = time.time()
+        try:
+            shifted, text = memory_report(self.proc.pid, self.want)
+        except Exception as e:  # noqa: BLE001 (the game is closing, or the memory is not readable)
+            if self.state is None and self.proc.poll() is None:
+                self.state = "unread"
+                LOG.note(f"память игры: не проверена: {e}")
+            return
+        self.count += 1
+        state = (bool(shifted), "байткод совпадает" in text)
+        if state != self.state:  # self-changing scripts of a mod are written down once, not every time
+            self.state = state
+            LOG.note(f"память игры: {text}")
+        if shifted and not self.shifted:
+            self.shifted = True
+            threading.Thread(target=msg, daemon=True, args=(
+                "Скрипты в памяти игры не совпадают с кэшем: сдвинуты номера символов.\n\nНЕ СОХРАНЯЙТЕСЬ и закройте "
+                f"игру. Прежние сохранения лежат в {SAVE_BACKUP}. Удалите папку _fastload_compiled и соберите кэш "
+                f"заново (--undo, затем install.bat).{SEND_LOG}",)).start()
+
+    def summary(self):
+        if self.count > 1:
+            LOG.note(f"память за игру проверена {self.count} раз(а): " + ("БЫЛ СДВИГ" if self.shifted else "сдвигов не было"))
 
 
 def is_game(p):
